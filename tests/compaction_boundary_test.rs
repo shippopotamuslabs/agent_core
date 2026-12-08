@@ -1,4 +1,7 @@
-//! TDD Red — compaction boundary scenarios LALR-03, LALR-09, LALR-14, LALR-15, LALR-16, LALR-19.
+//! Compaction boundary scenarios LALR-03, LALR-09, LALR-14, LALR-15, LALR-16, LALR-19.
+//! (ENC-309: LALR-03/09/15 were stale specs from the global-catalog era,
+//! not pending features — the harness now declares its tool host-style.
+//! See src/lalr_harness.rs `scenario_tool_semantics`.)
 
 use agent_core::events::CompactionTrigger;
 use agent_core::lalr_harness::{
