@@ -732,7 +732,6 @@ fn tb_11_invalid_phase_submit_tool_results_does_not_inject() {
 /// TB-12 — repair reject-only turn merges `_agent` before CallModel.
 #[test]
 fn tb_12_reject_only_synthetic_turn_merges_agent_before_call_model() {
-    use agent_core::catalog::ToolCatalog;
     use agent_core::repair::{RepairOutcome, ToolRepairPipeline};
 
     let reject_raw = RawToolCall {
