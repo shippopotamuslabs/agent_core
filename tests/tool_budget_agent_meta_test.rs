@@ -914,8 +914,8 @@ fn md_02_production_kotlin_sources_do_not_reference_agent() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir.join("../..");
     let paths = [
-        repo_root.join("feature/inference/src/main"),
-        repo_root.join("core/agent/src/main"),
+        repo_root.join("core/infrastructure/inference/src/main"),
+        repo_root.join("core/infrastructure/agent/src/main"),
     ];
 
     for path in &paths {
