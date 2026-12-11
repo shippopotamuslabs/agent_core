@@ -3,8 +3,9 @@
 use serde_json::{json, Map, Value};
 
 use crate::guardrails::GuardrailState;
-use crate::message::{AgentMessage, AgentRole};
+use crate::message::{AgentMessage, AgentRole, MessageMeta};
 use crate::session::{AgentConfig, AgentSession};
+use crate::tool_name::ToolName;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolBudgetShutdownReason {
@@ -62,10 +63,7 @@ pub fn build_budget_prose_content(meta: &AgentToolBudgetMeta) -> String {
     };
     format!(
         "<system_context>\nTool budget: {}/{} used ({} remaining). {}\n</system_context>",
-        meta.tool_calls_used,
-        meta.tool_calls_limit,
-        meta.tool_calls_remaining,
-        status
+        meta.tool_calls_used, meta.tool_calls_limit, meta.tool_calls_remaining, status
     )
 }
 
@@ -73,7 +71,7 @@ pub fn build_budget_prose_content(meta: &AgentToolBudgetMeta) -> String {
 pub fn resolve_shutdown_reason(
     guardrails: &GuardrailState,
     config: &AgentConfig,
-    last_model_response_tool_names: &[String],
+    last_model_response_tool_names: &[ToolName],
 ) -> ToolBudgetShutdownReason {
     let limit = guardrails.effective_max_tool_calls(config, last_model_response_tool_names);
     if guardrails.tool_calls_executed >= limit {
@@ -139,7 +137,7 @@ pub fn build_synthetic_budget_message(
         id: format!("tool-agent-budget-{turn_index}-{seq}"),
         role: AgentRole::Tool,
         content: build_budget_prose_content(meta),
-        metadata: json!({ "agent_tool_budget": true }),
+        metadata: MessageMeta::new().with_agent_tool_budget(),
     }
 }
 
@@ -163,12 +161,7 @@ pub fn inject_tool_budget_into_session(
     let seq = session
         .messages
         .iter()
-        .filter(|m| {
-            m.metadata
-                .get("agent_tool_budget")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-        })
+        .filter(|m| m.metadata.agent_tool_budget())
         .count() as u32;
     let synthetic = build_synthetic_budget_message(turn_index, seq, meta);
     let message_id = synthetic.id.clone();

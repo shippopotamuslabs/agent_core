@@ -1,28 +1,16 @@
 //! TDD Red — tool context index tests (S13, S14, E6, M6).
 
-use std::sync::Arc;
-
 use agent_core::action::AgentAction;
-use agent_core::context_store::ContextReferenceKind;
+use agent_core::catalog::ToolSpec;
 use agent_core::engine::{AgentEngine, SessionIoParams};
-use agent_core::events::AgentError;
-use agent_core::host::{AgentToolExecutor, AgentTransport, NoOpSummarizer};
-use agent_core::message::{AgentMessage, AgentRole, ToolCallRecord, ToolResultRecord};
+use agent_core::message::{AgentMessage, AgentRole, MessageMeta};
 use agent_core::policy::ContextPolicyTier;
 use agent_core::session::{AgentConfig, SessionCapabilities};
-use agent_core::turn_io::{ModelRequest, ModelResponse};
+use agent_core::tool_name::ToolName;
+use agent_core::tool_semantics::{ToolCatalogConfig, ToolSemanticsConfig};
 
-struct PanicTransport;
-impl AgentTransport for PanicTransport {
-    fn complete_model_turn(&self, _: ModelRequest) -> Result<ModelResponse, AgentError> {
-        panic!("unused");
-    }
-}
-struct PanicExec;
-impl AgentToolExecutor for PanicExec {
-    fn execute_tools(&self, _: Vec<ToolCallRecord>) -> Result<Vec<ToolResultRecord>, AgentError> {
-        panic!("unused");
-    }
+fn tn(name: &str) -> ToolName {
+    ToolName::new(name).expect("test tool name must be valid")
 }
 
 const SCHEMAS_JSON: &str = r#"[
@@ -32,37 +20,36 @@ const SCHEMAS_JSON: &str = r#"[
 
 #[test]
 fn s13_tool_schemas_are_deferred_into_compact_tool_context_index() {
-    let mut cfg = AgentConfig::default();
-    cfg.enable_tool_schema_deferral = true;
+    let cfg = AgentConfig {
+        enable_tool_schema_deferral: true,
+        ..Default::default()
+    };
     let caps = SessionCapabilities {
         tool_schema_deferral_supported: true,
         context_policy_tier: ContextPolicyTier::HostedMutable,
         ..Default::default()
     };
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(PanicExec),
-        Arc::new(NoOpSummarizer),
-    );
-    let handle = eng.create_session(
-        vec![AgentMessage {
-            id: "u1".into(),
-            role: AgentRole::User,
-            content: "hi".into(),
-            metadata: serde_json::Value::Null,
-        }],
-        cfg,
-        caps,
-        serde_json::Value::Null,
-        SessionIoParams {
-            provider: "anthropic".into(),
-            context_window_tokens: 200_000,
-            tool_catalog_json: "[]".into(),
-            tool_schema_registry_json: "[]".into(),
-            tools_schema_json: SCHEMAS_JSON.into(),
-            system_prompt: "sys".into(),
-        },
-    );
+    let eng = AgentEngine::new();
+    let handle = eng
+        .create_session(
+            vec![AgentMessage {
+                id: "u1".into(),
+                role: AgentRole::User,
+                content: "hi".into(),
+                metadata: MessageMeta::new(),
+            }],
+            cfg,
+            caps,
+            serde_json::Value::Null,
+            SessionIoParams::new(
+                "anthropic".into(),
+                200_000,
+                SCHEMAS_JSON.into(),
+                "sys".into(),
+            )
+            .expect("valid test io params"),
+        )
+        .expect("valid config creates session");
 
     match eng.next_action(&handle) {
         AgentAction::CallModel(req) => {
@@ -76,14 +63,16 @@ fn s13_tool_schemas_are_deferred_into_compact_tool_context_index() {
                 .map(|s| s.name.as_str())
                 .collect();
             assert_eq!(names, vec!["web_search", "append_blocks"]);
+            // ENC-296: no schema text is stashed anymore (host owns the
+            // registry), so the index carries advertised metadata only.
             assert!(
-                index.full_schema_ref.starts_with("tool-schema-"),
-                "full_schema_ref must start with 'tool-schema-', got {}",
-                index.full_schema_ref
+                eng.search_context_references(&handle, "web_search".into(), 5)
+                    .is_empty(),
+                "no schema text may be stashed in the ContextStore"
             );
             // Crude token estimate of tools_schema_json must drop sharply when
             // deferral is in effect.
-            let token_estimate = req.tools_schema_json.len() as u32 / 4;
+            let token_estimate = req.tools_schema_json().len() as u32 / 4;
             assert!(
                 token_estimate < 128,
                 "tools_schema_json token estimate must be < 128, got {}",
@@ -95,153 +84,292 @@ fn s13_tool_schemas_are_deferred_into_compact_tool_context_index() {
 }
 
 #[test]
-fn s14_deferred_tool_schema_metadata_can_be_searched_and_loaded() {
-    // Drive the index build through the engine's `next_action`, which the
-    // spec says is the entry point that registers tool schemas into the
-    // engine-owned ContextStore when deferral is enabled. Then search and
-    // read back through the engine APIs so both ends share the same store.
-    let mut cfg = AgentConfig::default();
-    cfg.enable_tool_schema_deferral = true;
+fn s14_deferred_tool_schema_metadata_is_advertised_without_stash() {
+    // ENC-296 re-pin: the engine no longer stashes schema text (host owns
+    // the registry; full schemas are served provider-side). Drive the index
+    // build through the engine's `next_action` and assert the advertised
+    // metadata is present while the store holds no schema text: search
+    // finds nothing to load.
+    let cfg = AgentConfig {
+        enable_tool_schema_deferral: true,
+        ..Default::default()
+    };
     let caps = SessionCapabilities {
         tool_schema_deferral_supported: true,
         ..Default::default()
     };
 
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(PanicExec),
-        Arc::new(NoOpSummarizer),
-    );
-    let handle = eng.create_session(
-        vec![AgentMessage {
-            id: "u1".into(),
-            role: AgentRole::User,
-            content: "hi".into(),
-            metadata: serde_json::Value::Null,
-        }],
-        cfg,
-        caps,
-        serde_json::Value::Null,
-        SessionIoParams {
-            provider: "anthropic".into(),
-            context_window_tokens: 200_000,
-            tool_catalog_json: "[]".into(),
-            tool_schema_registry_json: "[]".into(),
-            tools_schema_json: SCHEMAS_JSON.into(),
-            system_prompt: "sys".into(),
-        },
-    );
+    let eng = AgentEngine::new();
+    let handle = eng
+        .create_session(
+            vec![AgentMessage {
+                id: "u1".into(),
+                role: AgentRole::User,
+                content: "hi".into(),
+                metadata: MessageMeta::new(),
+            }],
+            cfg,
+            caps,
+            serde_json::Value::Null,
+            SessionIoParams::new(
+                "anthropic".into(),
+                200_000,
+                SCHEMAS_JSON.into(),
+                "sys".into(),
+            )
+            .expect("valid test io params"),
+        )
+        .expect("valid config creates session");
 
-    let schema_ref = match eng.next_action(&handle) {
+    let summaries = match eng.next_action(&handle) {
         AgentAction::CallModel(req) => req
             .tool_context_index
             .as_ref()
             .expect("tool_context_index expected when deferral enabled")
-            .full_schema_ref
+            .advertised_tools
             .clone(),
         other => panic!("expected CallModel, got {other:?}"),
     };
 
-    let hits = eng.search_context_references(&handle, "web_search".into(), 5);
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].kind, ContextReferenceKind::ToolSchema);
+    assert_eq!(summaries.len(), 2);
+    assert_eq!(summaries[0].name, "web_search");
+    assert!(summaries[0].description_preview.contains("Search the web"));
+    assert_eq!(summaries[1].name, "append_blocks");
 
-    let raw = eng
-        .read_context_reference(&handle, schema_ref)
-        .expect("schema reference should be loadable through the engine");
-    assert!(raw.contains("web_search"));
+    let hits = eng.search_context_references(&handle, "web_search".into(), 5);
+    assert!(
+        hits.is_empty(),
+        "no schema text may be stashed for search/read-back, got {hits:?}"
+    );
 }
 
 #[test]
-fn e6_tool_schema_deferral_disabled_falls_back_to_full_schema_json() {
-    let mut cfg = AgentConfig::default();
-    cfg.enable_tool_schema_deferral = true;
+fn e6_tool_schema_deferral_disabled_falls_back_to_active_schema_json() {
+    let cfg = AgentConfig {
+        enable_tool_schema_deferral: true,
+        ..Default::default()
+    };
     let caps = SessionCapabilities {
         tool_schema_deferral_supported: false,
         ..Default::default()
     };
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(PanicExec),
-        Arc::new(NoOpSummarizer),
-    );
-    let handle = eng.create_session(
-        vec![AgentMessage {
-            id: "u1".into(),
-            role: AgentRole::User,
-            content: "hi".into(),
-            metadata: serde_json::Value::Null,
-        }],
-        cfg,
-        caps,
-        serde_json::Value::Null,
-        SessionIoParams {
-            provider: "anthropic".into(),
-            context_window_tokens: 200_000,
-            tool_catalog_json: "[]".into(),
-            tool_schema_registry_json: "[]".into(),
-            tools_schema_json: r#"[{"name":"web_search"}]"#.into(),
-            system_prompt: "sys".into(),
-        },
-    );
+    let eng = AgentEngine::new();
+    let handle = eng
+        .create_session(
+            vec![AgentMessage {
+                id: "u1".into(),
+                role: AgentRole::User,
+                content: "hi".into(),
+                metadata: MessageMeta::new(),
+            }],
+            cfg,
+            caps,
+            serde_json::Value::Null,
+            SessionIoParams::new(
+                "anthropic".into(),
+                200_000,
+                r#"[{"name":"web_search"}]"#.into(),
+                "sys".into(),
+            )
+            .expect("valid test io params"),
+        )
+        .expect("valid config creates session");
     match eng.next_action(&handle) {
         AgentAction::CallModel(req) => {
             assert!(req.tool_context_index.is_none());
-            assert_eq!(req.tools_schema_json, r#"[{"name":"web_search"}]"#);
+            assert_eq!(req.tools_schema_json(), r#"[{"name":"web_search"}]"#);
         }
         other => panic!("expected CallModel, got {other:?}"),
     }
 }
 
 #[test]
-fn m6_tool_deferral_cannot_drop_retrievability_for_omitted_schemas() {
-    // Drive everything through the engine so the store driving the index
-    // build and the store backing reads are the same instance.
-    let mut cfg = AgentConfig::default();
-    cfg.enable_tool_schema_deferral = true;
+fn m6_tool_deferral_advertises_active_tools_without_stashing_schemas() {
+    // ENC-296 re-pin: retrievability of full schemas moved host-side with
+    // the registry. The engine-side guarantee is now that deferral keeps
+    // advertising the active tools' metadata while stashing nothing: the
+    // full schemas stay out of the model payload (no catalog here) and out
+    // of the store.
+    let cfg = AgentConfig {
+        enable_tool_schema_deferral: true,
+        ..Default::default()
+    };
     let caps = SessionCapabilities {
         tool_schema_deferral_supported: true,
         ..Default::default()
     };
     let schemas = r#"[{"name":"rare_tool","description":"A rare tool"}]"#;
 
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(PanicExec),
-        Arc::new(NoOpSummarizer),
-    );
-    let handle = eng.create_session(
-        vec![AgentMessage {
-            id: "u1".into(),
-            role: AgentRole::User,
-            content: "hi".into(),
-            metadata: serde_json::Value::Null,
-        }],
-        cfg,
-        caps,
-        serde_json::Value::Null,
-        SessionIoParams {
-            provider: "anthropic".into(),
-            context_window_tokens: 200_000,
-            tool_catalog_json: "[]".into(),
-            tool_schema_registry_json: "[]".into(),
-            tools_schema_json: schemas.into(),
-            system_prompt: "sys".into(),
-        },
-    );
+    let eng = AgentEngine::new();
+    let handle = eng
+        .create_session(
+            vec![AgentMessage {
+                id: "u1".into(),
+                role: AgentRole::User,
+                content: "hi".into(),
+                metadata: MessageMeta::new(),
+            }],
+            cfg,
+            caps,
+            serde_json::Value::Null,
+            SessionIoParams::new("anthropic".into(), 200_000, schemas.into(), "sys".into())
+                .expect("valid test io params"),
+        )
+        .expect("valid config creates session");
 
-    // Force the engine to register schemas in its owned store.
-    let _ = match eng.next_action(&handle) {
+    // Drive the index build through the engine.
+    let req = match eng.next_action(&handle) {
         AgentAction::CallModel(req) => req,
         other => panic!("expected CallModel, got {other:?}"),
     };
 
-    let hits = eng.search_context_references(&handle, "rare_tool".into(), 5);
-    assert_eq!(hits.len(), 1);
-    let id = hits[0].id.clone();
+    let names: Vec<&str> = req
+        .tool_context_index
+        .as_ref()
+        .expect("tool_context_index expected when deferral enabled")
+        .advertised_tools
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["rare_tool"]);
+    // No catalog: the full schemas stay out of the model payload.
+    assert_eq!(req.tools_schema_json(), "[]");
 
-    let raw = eng
-        .read_context_reference(&handle, id)
-        .expect("schema should be readable by ref id");
-    assert!(raw.contains("rare_tool"));
+    // And no schema text is stashed in the engine-owned store.
+    let hits = eng.search_context_references(&handle, "rare_tool".into(), 5);
+    assert!(
+        hits.is_empty(),
+        "no schema text may be stashed in the ContextStore, got {hits:?}"
+    );
+}
+
+// ENC-297 D5 delta pin: legacy catalog-channel text (including the
+// semantics-file '{}' object form, which previously counted as catalog
+// presence via raw text) no longer counts. Catalog presence is the typed
+// ToolCatalog only: an empty catalog + active tools still defers (index
+// built from active, schemas withheld), built here through the fallible
+// constructor to also cover that surface.
+#[test]
+fn enc_297_empty_typed_catalog_defers_active_schemas() {
+    let semantics = ToolSemanticsConfig {
+        catalog: ToolCatalogConfig { tools: Vec::new() },
+        ..ToolSemanticsConfig::agnostic()
+    };
+    let mut cfg = AgentConfig::with_tool_semantics(semantics).expect("agnostic semantics valid");
+    assert!(cfg.tool_catalog.is_empty());
+    cfg.enable_tool_schema_deferral = true;
+    let caps = SessionCapabilities {
+        tool_schema_deferral_supported: true,
+        context_policy_tier: ContextPolicyTier::HostedMutable,
+        ..SessionCapabilities::default()
+    };
+    let eng = AgentEngine::new();
+    let handle = eng
+        .create_session(
+            vec![AgentMessage {
+                id: "u1".into(),
+                role: AgentRole::User,
+                content: "hi".into(),
+                metadata: MessageMeta::new(),
+            }],
+            cfg,
+            caps,
+            serde_json::Value::Null,
+            SessionIoParams::new(
+                "anthropic".into(),
+                200_000,
+                SCHEMAS_JSON.into(),
+                "sys".into(),
+            )
+            .expect("valid test io params"),
+        )
+        .expect("valid config creates session");
+    match eng.next_action(&handle) {
+        AgentAction::CallModel(req) => {
+            let names: Vec<&str> = req
+                .tool_context_index
+                .as_ref()
+                .expect("index built from active tools despite empty catalog")
+                .advertised_tools
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect();
+            assert_eq!(names, vec!["web_search", "append_blocks"]);
+            assert_eq!(req.tools_schema_json(), "[]");
+        }
+        other => panic!("expected CallModel, got {other:?}"),
+    }
+}
+
+// ENC-297 D5: a non-empty typed ToolCatalog counts as catalog presence, so
+// the deferred view is lifted — the index is still advertised, but the full
+// active schemas travel with the request.
+#[test]
+fn enc_297_nonempty_typed_catalog_shows_active_schemas() {
+    let semantics = ToolSemanticsConfig {
+        catalog: ToolCatalogConfig {
+            tools: vec![
+                ToolSpec {
+                    name: tn("web_search"),
+                    aliases: Vec::new(),
+                    reproducible: true,
+                    schema_hint: None,
+                },
+                ToolSpec {
+                    name: tn("append_blocks"),
+                    aliases: Vec::new(),
+                    reproducible: false,
+                    schema_hint: None,
+                },
+            ],
+        },
+        ..ToolSemanticsConfig::agnostic()
+    };
+    let mut cfg = AgentConfig::with_tool_semantics(semantics).expect("valid semantics");
+    assert_eq!(cfg.tool_catalog.len(), 2);
+    cfg.enable_tool_schema_deferral = true;
+    let caps = SessionCapabilities {
+        tool_schema_deferral_supported: true,
+        context_policy_tier: ContextPolicyTier::HostedMutable,
+        ..SessionCapabilities::default()
+    };
+    let eng = AgentEngine::new();
+    let handle = eng
+        .create_session(
+            vec![AgentMessage {
+                id: "u1".into(),
+                role: AgentRole::User,
+                content: "hi".into(),
+                metadata: MessageMeta::new(),
+            }],
+            cfg,
+            caps,
+            serde_json::Value::Null,
+            SessionIoParams::new(
+                "anthropic".into(),
+                200_000,
+                SCHEMAS_JSON.into(),
+                "sys".into(),
+            )
+            .expect("valid test io params"),
+        )
+        .expect("valid config creates session");
+    match eng.next_action(&handle) {
+        AgentAction::CallModel(req) => {
+            assert!(
+                req.tool_context_index.is_some(),
+                "index still advertised when catalog present"
+            );
+            let schemas: serde_json::Value =
+                serde_json::from_str(&req.tools_schema_json()).expect("valid schemas json");
+            let names: Vec<&str> = schemas
+                .as_array()
+                .expect("array")
+                .iter()
+                .map(|entry| entry.get("name").and_then(|name| name.as_str()).unwrap())
+                .collect();
+            assert_eq!(names, vec!["web_search", "append_blocks"]);
+        }
+        other => panic!("expected CallModel, got {other:?}"),
+    }
 }

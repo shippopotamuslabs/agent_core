@@ -17,7 +17,7 @@ use crate::tool_context::ToolContextIndex;
 /// comparison: `pressure_ratio_at_call_model` measures how full the context window
 /// was just before the model call; `compaction_passes_this_turn` and
 /// `destructive_tiers_this_turn` record how much compaction work happened this turn.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProviderContextSnapshot {
     pub transcript_revision: u64,
     pub sidecar_generation: u32,
@@ -37,28 +37,15 @@ pub struct ProviderContextSnapshot {
     pub pressure_ratio_at_call_model_millis: u32,
 }
 
-impl Default for ProviderContextSnapshot {
-    fn default() -> Self {
-        Self {
-            transcript_revision: 0,
-            sidecar_generation: 0,
-            sidecar_byte_len: 0,
-            compaction_passes_this_turn: 0,
-            destructive_tiers_this_turn: 0,
-            pressure_ratio_at_call_model_millis: 0,
-        }
-    }
-}
-
 /// Builds bounded JSON sidecar payloads per model call.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SidecarBuilder {
     generation: u32,
     rolling_cache: Vec<RollingCacheEntry>,
     last_ledger_json: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct RollingCacheEntry {
     generation: u32,
     byte_len: usize,
@@ -86,10 +73,9 @@ impl SidecarBuilder {
         budget: usize,
     ) -> Option<String> {
         let full = serde_json::to_string(ledger).ok()?;
-        let payload = if self.last_ledger_json.is_none() {
-            full.clone()
-        } else {
-            ledger_delta_json(self.last_ledger_json.as_ref().unwrap(), &full)
+        let payload = match self.last_ledger_json.as_ref() {
+            None => full.clone(),
+            Some(previous) => ledger_delta_json(previous, &full),
         };
 
         let bounded = enforce_byte_budget(
@@ -97,6 +83,7 @@ impl SidecarBuilder {
             &payload,
             budget,
             ContextReferenceKind::ArtifactSnapshot,
+            "ledger",
             "ledger_snapshot",
         );
         self.last_ledger_json = Some(full);
@@ -109,17 +96,16 @@ impl SidecarBuilder {
         index: &ToolContextIndex,
         budget: usize,
     ) -> Option<String> {
-        let mut payload_index = index.clone();
-        if payload_index.full_schema_ref.len() > 64 {
-            let len = payload_index.full_schema_ref.len();
-            payload_index.full_schema_ref = format!("<omitted:{len} chars>");
-        }
-        let payload = serde_json::to_string(&payload_index).ok()?;
+        // ENC-296: the index payload is advertisement-only (no schema text)
+        // and browsable by design; oversized payloads spill under the
+        // dedicated ToolIndex kind so the kind describes the content.
+        let payload = serde_json::to_string(index).ok()?;
         Some(enforce_byte_budget(
             store,
             &payload,
             budget,
-            ContextReferenceKind::ToolCatalogIndex,
+            ContextReferenceKind::ToolIndex,
+            "tool-index",
             "tool_context_index",
         ))
     }
@@ -136,6 +122,7 @@ impl SidecarBuilder {
             &payload,
             budget,
             ContextReferenceKind::FileOutline,
+            "file-index",
             "file_context_index",
         ))
     }
@@ -166,20 +153,30 @@ impl SidecarBuilder {
     }
 }
 
+/// The sequence embedded in a minted sidecar ID
+/// (`ctxref-<prefix>-<seq>`), or `None` for an ID this module did not
+/// mint. The grammar lives here, beside [`insert_spilled_sidecar`]
+/// which produces it: snapshot restore hands this classifier to
+/// [`ContextStore::validate_restored`] so the store can enforce its
+/// sequence invariant without learning the ID shape (ENC-308 A2).
+pub(crate) fn minted_id_sequence(id: &str) -> Option<u64> {
+    let rest = id.strip_prefix("ctxref-")?;
+    let (_, suffix) = rest.rsplit_once('-')?;
+    if suffix.is_empty() || !suffix.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse::<u64>().ok()
+}
+
 fn insert_spilled_sidecar(
     store: &mut ContextStore,
     payload: &str,
     kind: ContextReferenceKind,
+    id_prefix: &str,
     title: &str,
 ) -> String {
     let seq = store.next_sequence();
-    let prefix = match kind {
-        ContextReferenceKind::ArtifactSnapshot => "ledger",
-        ContextReferenceKind::ToolCatalogIndex => "tool-index",
-        ContextReferenceKind::FileOutline => "file-index",
-        _ => "sidecar",
-    };
-    let id = format!("ctxref-{}-{}", prefix, seq);
+    let id = format!("ctxref-{}-{}", id_prefix, seq);
     let preview = make_preview(payload);
     let reference = ContextReference {
         id: id.clone(),
@@ -206,12 +203,13 @@ fn enforce_byte_budget(
     payload: &str,
     budget: usize,
     kind: ContextReferenceKind,
+    id_prefix: &str,
     title: &str,
 ) -> String {
     if payload.len() <= budget {
         return payload.to_string();
     }
-    let ref_id = insert_spilled_sidecar(store, payload, kind, title);
+    let ref_id = insert_spilled_sidecar(store, payload, kind, id_prefix, title);
     let truncated = json!({
         "refs": [ref_id],
         "truncated": true,
@@ -238,4 +236,34 @@ fn ledger_delta_json(previous_full: &str, current_full: &str) -> String {
     }
 
     serde_json::to_string(&Value::Object(delta)).unwrap_or_else(|_| "{}".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minted_id_sequence_reads_the_minting_grammar() {
+        assert_eq!(minted_id_sequence("ctxref-ledger-0"), Some(0));
+        assert_eq!(minted_id_sequence("ctxref-sidecar-7"), Some(7));
+        // Hyphenated prefixes: the sequence is the FINAL component.
+        assert_eq!(minted_id_sequence("ctxref-tool-index-12"), Some(12));
+        assert_eq!(minted_id_sequence("ctxref-file-index-3"), Some(3));
+    }
+
+    #[test]
+    fn minted_id_sequence_rejects_foreign_and_unshaped_ids() {
+        assert_eq!(minted_id_sequence("term-1"), None);
+        assert_eq!(minted_id_sequence("ctxref-note-x"), None);
+        assert_eq!(minted_id_sequence("ctxref-ledger-"), None);
+        // A bare sequence with no prefix component is not a minted ID.
+        assert_eq!(minted_id_sequence("ctxref-7"), None);
+        assert_eq!(minted_id_sequence(""), None);
+        // An all-digit suffix that overflows u64 was never minted here
+        // (sequences come from the store's u64 counter).
+        assert_eq!(
+            minted_id_sequence("ctxref-ledger-99999999999999999999999"),
+            None
+        );
+    }
 }

@@ -1,14 +1,30 @@
 //! In-memory context store for spilled tool output, terminal output, history
-//! snapshots, artifact snapshots, file outlines/chunks, and tool schemas.
+//! snapshots, artifact snapshots, and file outlines/chunks.
 //!
 //! The store is engine-owned (lives on [`crate::engine::state::InnerSession`])
 //! and exposes deterministic-ish IDs that compaction tiers can attach to model
 //! requests as [`ContextReference`] handles. The host (or future model tool)
 //! retrieves the full payload via the engine's read/search APIs.
+//!
+//! (ENC-296: the former host-owned `ToolSchema` / `ToolCatalogIndex` kinds
+//! are deleted with the tool registry — the host owns the registry and no
+//! schema text is stashed here. The remaining kinds are engine-created.)
+//!
+//! ### ENC-292 decision: no storage port for `ContextStore`
+//!
+//! `ContextStore` is deliberately **not** behind a host-supplied storage port.
+//! It is session-scoped in-memory application state, not platform
+//! infrastructure: entries live and die with the owning session (deduplicated
+//! by content, expired by turn index), it performs no I/O, has no platform
+//! variance (no filesystem/keychain/network access), and every constructor is
+//! already plain Rust (`ContextStore::default()`). Porting it would add host
+//! surface and FFI callback round-trips for zero isolation benefit. If a host
+//! ever needs cross-session persistence, that belongs in a new snapshot
+//! import/export API on the engine — not a storage trait inside the session.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,10 +34,9 @@ pub enum ContextReferenceKind {
     TerminalOutput,
     HistorySnapshot,
     ArtifactSnapshot,
+    ToolIndex,
     FileOutline,
     FileChunk,
-    ToolSchema,
-    ToolCatalogIndex,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,7 +50,7 @@ pub struct ContextReference {
     pub retrieval_hint: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextStoreEntry {
     pub reference: ContextReference,
     pub content: String,
@@ -69,6 +84,7 @@ pub fn is_browsable_context_kind(kind: &ContextReferenceKind) -> bool {
             | ContextReferenceKind::HistorySnapshot
             | ContextReferenceKind::TerminalOutput
             | ContextReferenceKind::ArtifactSnapshot
+            | ContextReferenceKind::ToolIndex
     )
 }
 
@@ -93,7 +109,29 @@ pub fn make_preview(content: &str) -> String {
     }
 }
 
-#[derive(Default, Debug, Clone)]
+/// Why a restored [`ContextStore`] failed
+/// [`ContextStore::validate_restored`].
+///
+/// The store owns this error family: restore invariants are store
+/// invariants, so no other module's error is borrowed for them.
+/// Fallible callers (snapshot import) map it onto their own boundary
+/// error.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ContextStoreRestoreError {
+    /// A map key disagrees with the reference id of the entry under it.
+    #[error("context store key '{key}' does not match its entry reference id '{id}'")]
+    KeyIdMismatch { key: String, id: String },
+    /// `next_seq` is not ahead of the largest minted sequence among
+    /// restored IDs; the next minted ID would overwrite a restored
+    /// entry.
+    #[error(
+        "context store next_seq {next_seq} must be greater than the largest \
+         minted sequence {minted_max} among restored entry ids"
+    )]
+    SequenceNotAhead { next_seq: u64, minted_max: u64 },
+}
+
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct ContextStore {
     /// Stable insertion-ordered map keyed by reference id.
     entries: BTreeMap<String, ContextStoreEntry>,
@@ -123,6 +161,52 @@ impl ContextStore {
         let reference = entry.reference.clone();
         self.entries.insert(reference.id.clone(), entry);
         reference
+    }
+
+    /// Restore-time invariant check (ENC-305 fix pass, M3; decoupled
+    /// ENC-308 A2), run by snapshot import before the store is
+    /// installed in a live session.
+    ///
+    /// The live invariants [`ContextStore::insert_entry`] maintains are
+    /// re-checked, never re-established: every map key must equal its
+    /// entry's `reference.id`, and `next_seq` must be greater than
+    /// every sequence number embedded in a restored minted ID, so a
+    /// future minted ID can never collide with — and silently
+    /// overwrite — a restored entry. Content dedup is deliberately NOT
+    /// re-run and entries are NOT replayed through `insert_entry`:
+    /// entries are data, and replaying could silently drop them.
+    ///
+    /// The store owns the invariants but NOT the minted-ID grammar:
+    /// `minted_sequence` is the caller's classifier, supplied by the
+    /// module that mints the IDs, returning the sequence an ID embeds
+    /// or `None` for a foreign ID. Foreign IDs impose no constraint.
+    pub fn validate_restored(
+        &self,
+        minted_sequence: impl Fn(&str) -> Option<u64>,
+    ) -> Result<(), ContextStoreRestoreError> {
+        for (key, entry) in &self.entries {
+            if key != &entry.reference.id {
+                return Err(ContextStoreRestoreError::KeyIdMismatch {
+                    key: key.clone(),
+                    id: entry.reference.id.clone(),
+                });
+            }
+        }
+        let mut max_minted: Option<u64> = None;
+        for key in self.entries.keys() {
+            if let Some(n) = minted_sequence(key) {
+                max_minted = Some(max_minted.map_or(n, |max: u64| max.max(n)));
+            }
+        }
+        if let Some(minted_max) = max_minted {
+            if self.next_seq <= minted_max {
+                return Err(ContextStoreRestoreError::SequenceNotAhead {
+                    next_seq: self.next_seq,
+                    minted_max,
+                });
+            }
+        }
+        Ok(())
     }
 
     pub fn get(&self, id: &str) -> Option<&ContextStoreEntry> {
@@ -288,8 +372,16 @@ mod tests {
     #[test]
     fn dedup_keeps_newest_reference_for_duplicate_content() {
         let mut store = ContextStore::default();
-        store.insert_entry(entry("old", ContextReferenceKind::ToolOutput, "dup payload"));
-        store.insert_entry(entry("new", ContextReferenceKind::ToolOutput, "dup payload"));
+        store.insert_entry(entry(
+            "old",
+            ContextReferenceKind::ToolOutput,
+            "dup payload",
+        ));
+        store.insert_entry(entry(
+            "new",
+            ContextReferenceKind::ToolOutput,
+            "dup payload",
+        ));
         assert!(store.get("old").is_none());
         assert_eq!(store.get("new").unwrap().content, "dup payload");
         assert_eq!(store.len(), 1);
@@ -306,10 +398,127 @@ mod tests {
     }
 
     #[test]
-    fn is_browsable_context_kind_excludes_infrastructure_refs() {
-        assert!(is_browsable_context_kind(&ContextReferenceKind::ToolOutput));
-        assert!(!is_browsable_context_kind(&ContextReferenceKind::ToolSchema));
-        assert!(!is_browsable_context_kind(&ContextReferenceKind::ToolCatalogIndex));
+    fn is_browsable_context_kind_covers_all_engine_created_refs() {
+        // ENC-296: the host-owned ToolSchema/ToolCatalogIndex kinds are
+        // deleted, so every remaining (engine-created) kind is browsable.
+        // Re-pinned from the old exclusion assertions: the contract is now
+        // that no infrastructure kind survives outside this list.
+        // The exhaustive match below has no wildcard arm on purpose: adding
+        // a future variant fails compilation here until it is classified.
+        for kind in [
+            ContextReferenceKind::ToolOutput,
+            ContextReferenceKind::TerminalOutput,
+            ContextReferenceKind::HistorySnapshot,
+            ContextReferenceKind::ArtifactSnapshot,
+            ContextReferenceKind::ToolIndex,
+            ContextReferenceKind::FileOutline,
+            ContextReferenceKind::FileChunk,
+        ] {
+            match kind {
+                ContextReferenceKind::ToolOutput
+                | ContextReferenceKind::TerminalOutput
+                | ContextReferenceKind::HistorySnapshot
+                | ContextReferenceKind::ArtifactSnapshot
+                | ContextReferenceKind::ToolIndex
+                | ContextReferenceKind::FileOutline
+                | ContextReferenceKind::FileChunk => assert!(
+                    is_browsable_context_kind(&kind),
+                    "{kind:?} must be browsable"
+                ),
+            }
+        }
+    }
+
+    /// Test classifier standing in for the production minted-ID
+    /// classifier (the sidecar builder's) at the validate_restored
+    /// seam: IDs shaped `mint-<prefix>-<seq>`. The store's restore
+    /// tests deliberately use a FOREIGN grammar — the store must
+    /// enforce its invariants for whatever classifier it is handed,
+    /// without knowing any ID shape itself (ENC-308 A2).
+    fn test_minted_sequence(id: &str) -> Option<u64> {
+        let rest = id.strip_prefix("mint-")?;
+        let (_, suffix) = rest.rsplit_once('-')?;
+        if suffix.is_empty() || !suffix.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        suffix.parse::<u64>().ok()
+    }
+
+    #[test]
+    fn validate_restored_accepts_live_invariants() {
+        // M3: a store built through insert_entry (plus minted-seq usage)
+        // passes restore validation.
+        let mut store = ContextStore::default();
+        store.insert_entry(entry(
+            "mint-sidecar-0",
+            ContextReferenceKind::ToolOutput,
+            "payload",
+        ));
+        let _ = store.next_sequence();
+        store.insert_entry(entry(
+            "term-1",
+            ContextReferenceKind::TerminalOutput,
+            "other",
+        ));
+        store
+            .validate_restored(test_minted_sequence)
+            .expect("live store must validate");
+    }
+
+    #[test]
+    fn validate_restored_rejects_key_id_mismatch() {
+        // M3: entries are installed verbatim by serde, bypassing
+        // insert_entry, so a key != reference.id store is constructible
+        // and must be caught here.
+        let mut store = ContextStore::default();
+        store.entries.insert(
+            "wrong-key".to_string(),
+            entry("real-id", ContextReferenceKind::ToolOutput, "payload"),
+        );
+        let error = store
+            .validate_restored(test_minted_sequence)
+            .expect_err("key/id mismatch must fail");
+        assert_eq!(
+            error,
+            ContextStoreRestoreError::KeyIdMismatch {
+                key: "wrong-key".to_string(),
+                id: "real-id".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn validate_restored_rejects_next_seq_behind_minted_suffix() {
+        // M3: next_seq reset to the largest minted sequence would let
+        // a future minted ID overwrite the restored entry.
+        let mut store = ContextStore::default();
+        store.insert_entry(entry(
+            "mint-sidecar-3",
+            ContextReferenceKind::ToolOutput,
+            "payload",
+        ));
+        store.next_seq = 3;
+        let error = store
+            .validate_restored(test_minted_sequence)
+            .expect_err("next_seq not ahead of suffixes must fail");
+        assert_eq!(
+            error,
+            ContextStoreRestoreError::SequenceNotAhead {
+                next_seq: 3,
+                minted_max: 3,
+            }
+        );
+        store.next_seq = 4;
+        store
+            .validate_restored(test_minted_sequence)
+            .expect("next_seq ahead must pass");
+        // Foreign keys and non-numeric suffixes impose no constraint.
+        let mut store = ContextStore::default();
+        store.insert_entry(entry("term-9", ContextReferenceKind::TerminalOutput, "x"));
+        store.insert_entry(entry("mint-note-x", ContextReferenceKind::ToolOutput, "y"));
+        store
+            .validate_restored(test_minted_sequence)
+            .expect("unshaped keys must pass");
     }
 
     #[test]

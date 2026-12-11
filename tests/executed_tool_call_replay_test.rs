@@ -4,15 +4,16 @@
 #[path = "support/mod.rs"]
 mod support;
 
-use support::enclave_test_agent_config::enclave_test_agent_config;
-use std::sync::{Arc, Mutex};
+use support::enclave_test_agent_config::{
+    enclave_test_agent_config, enclave_test_agent_config_for,
+};
 
 use agent_core::action::AgentAction;
 use agent_core::engine::{AgentEngine, SessionIoParams, SessionTestSnapshot};
-use agent_core::host::{AgentToolExecutor, AgentTransport, NoOpSummarizer};
-use agent_core::message::{AgentMessage, AgentRole, ToolCallRecord, ToolResultRecord};
+use agent_core::message::{AgentMessage, AgentRole, MessageMeta, ToolResultRecord};
 use agent_core::session::SessionCapabilities;
-use agent_core::turn_io::{FinishReason, ModelRequest, ModelResponse, RawToolCall};
+use agent_core::tool_call_format::ToolCallFormat;
+use agent_core::turn_io::{FinishReason, ModelResponse, RawToolCall};
 
 const VALID_DSML_WEB_SEARCH: &str = concat!(
     "<|DSML|tool_calls><|DSML|invoke name=\"web_search\">",
@@ -20,50 +21,9 @@ const VALID_DSML_WEB_SEARCH: &str = concat!(
     "</|DSML|invoke></|DSML|tool_calls>"
 );
 
-struct PanicTransport;
-
-impl AgentTransport for PanicTransport {
-    fn complete_model_turn(
-        &self,
-        _: ModelRequest,
-    ) -> Result<ModelResponse, agent_core::events::AgentError> {
-        panic!("transport unused")
-    }
-}
-
-struct RecordingExecutor {
-    pub results: Mutex<Vec<ToolCallRecord>>,
-}
-
-impl AgentToolExecutor for RecordingExecutor {
-    fn execute_tools(
-        &self,
-        calls: Vec<ToolCallRecord>,
-    ) -> Result<Vec<ToolResultRecord>, agent_core::events::AgentError> {
-        self.results.lock().unwrap().extend(calls.clone());
-        Ok(calls
-            .into_iter()
-            .map(|c| ToolResultRecord {
-                call_id: c.call_id,
-                result_json: r#"{"results":[{"title":"ok"}]}"#.into(),
-                truncated: false,
-                soft_failure: false,
-                activated_tool_names: Vec::new(),
-                result_metadata: None,
-            })
-            .collect())
-    }
-}
-
 fn io_large() -> SessionIoParams {
-    SessionIoParams {
-        provider: "openrouter".into(),
-        context_window_tokens: 200_000,
-        tool_catalog_json: "[]".into(),
-        tool_schema_registry_json: "[]".into(),
-        tools_schema_json: "[]".into(),
-        system_prompt: "sys".into(),
-    }
+    SessionIoParams::new("openrouter".into(), 200_000, "[]".into(), "sys".into())
+        .expect("valid test io params")
 }
 
 fn user_msg() -> AgentMessage {
@@ -71,13 +31,11 @@ fn user_msg() -> AgentMessage {
         id: "u1".into(),
         role: AgentRole::User,
         content: "hi".into(),
-        metadata: serde_json::Value::Null,
+        metadata: MessageMeta::new(),
     }
 }
 
-fn new_session(
-    eng: &AgentEngine<PanicTransport, RecordingExecutor, NoOpSummarizer>,
-) -> agent_core::engine::SessionHandle {
+fn new_session(eng: &AgentEngine) -> agent_core::engine::SessionHandle {
     eng.create_session(
         vec![user_msg()],
         enclave_test_agent_config(),
@@ -90,6 +48,7 @@ fn new_session(
         serde_json::Value::Null,
         io_large(),
     )
+    .expect("valid config creates session")
 }
 
 fn last_assistant_message(snapshot: &SessionTestSnapshot) -> &AgentMessage {
@@ -101,38 +60,32 @@ fn last_assistant_message(snapshot: &SessionTestSnapshot) -> &AgentMessage {
         .expect("last assistant message")
 }
 
-fn raw_tool_calls_array(snapshot: &SessionTestSnapshot) -> &[serde_json::Value] {
-    let meta = &last_assistant_message(snapshot).metadata;
-    meta.get("raw_tool_calls")
-        .and_then(|v| v.as_array())
-        .map(|a| a.as_slice())
-        .unwrap_or(&[])
+fn raw_tool_calls_array(snapshot: &SessionTestSnapshot) -> &[RawToolCall] {
+    last_assistant_message(snapshot).metadata.raw_tool_calls()
 }
 
-fn raw_tool_call_field<'a>(entry: &'a serde_json::Value, field: &str) -> &'a str {
-    entry
-        .get(field)
-        .and_then(|v| v.as_str())
-        .unwrap_or_else(|| panic!("raw_tool_calls entry missing {field}: {entry}"))
+fn raw_tool_call_field<'a>(entry: &'a RawToolCall, field: &str) -> &'a str {
+    match field {
+        "name" => entry.name.as_str(),
+        "id" => entry
+            .id
+            .as_deref()
+            .unwrap_or_else(|| panic!("raw_tool_calls entry missing id: {entry:?}")),
+        "arguments_json" => entry.arguments_json.as_str(),
+        _ => panic!("raw_tool_calls unknown field {field}"),
+    }
 }
 
 fn non_budget_tool_messages(snapshot: &SessionTestSnapshot) -> Vec<&AgentMessage> {
     snapshot
         .messages
         .iter()
-        .filter(|m| {
-            m.role == AgentRole::Tool
-                && !m
-                    .metadata
-                    .get("agent_tool_budget")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-        })
+        .filter(|m| m.role == AgentRole::Tool && !m.metadata.agent_tool_budget())
         .collect()
 }
 
 fn submit_tool_use(
-    eng: &AgentEngine<PanicTransport, RecordingExecutor, NoOpSummarizer>,
+    eng: &AgentEngine,
     h: &agent_core::engine::SessionHandle,
     tool_calls: Vec<RawToolCall>,
 ) {
@@ -152,14 +105,7 @@ fn submit_tool_use(
 
 #[test]
 fn etr_r_01_fence_wrapped_arguments_canonicalized_in_raw_tool_calls() {
-    let exec = Arc::new(RecordingExecutor {
-        results: Mutex::new(Vec::new()),
-    });
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        exec.clone(),
-        Arc::new(NoOpSummarizer),
-    );
+    let eng = AgentEngine::new();
     let h = new_session(&eng);
     submit_tool_use(
         &eng,
@@ -193,14 +139,7 @@ fn etr_r_01_fence_wrapped_arguments_canonicalized_in_raw_tool_calls() {
 
 #[test]
 fn etr_r_02_fuzzy_tool_name_web_seach_stored_as_web_search() {
-    let exec = Arc::new(RecordingExecutor {
-        results: Mutex::new(Vec::new()),
-    });
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        exec.clone(),
-        Arc::new(NoOpSummarizer),
-    );
+    let eng = AgentEngine::new();
     let h = new_session(&eng);
     submit_tool_use(
         &eng,
@@ -226,13 +165,7 @@ fn etr_r_02_fuzzy_tool_name_web_seach_stored_as_web_search() {
 
 #[test]
 fn etr_r_03_append_blocks_complete_alias_stored_as_is_complete() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(RecordingExecutor {
-            results: Mutex::new(Vec::new()),
-        }),
-        Arc::new(NoOpSummarizer),
-    );
+    let eng = AgentEngine::new();
     let h = new_session(&eng);
     submit_tool_use(
         &eng,
@@ -262,13 +195,7 @@ fn etr_r_03_append_blocks_complete_alias_stored_as_is_complete() {
 
 #[test]
 fn etr_r_04_valid_json_metadata_matches_execute_tools_record() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(RecordingExecutor {
-            results: Mutex::new(Vec::new()),
-        }),
-        Arc::new(NoOpSummarizer),
-    );
+    let eng = AgentEngine::new();
     let h = new_session(&eng);
     submit_tool_use(
         &eng,
@@ -300,13 +227,7 @@ fn etr_r_04_valid_json_metadata_matches_execute_tools_record() {
 
 #[test]
 fn etr_r_05_reject_only_turn_persists_empty_raw_tool_calls() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(RecordingExecutor {
-            results: Mutex::new(Vec::new()),
-        }),
-        Arc::new(NoOpSummarizer),
-    );
+    let eng = AgentEngine::new();
     let h = new_session(&eng);
     submit_tool_use(
         &eng,
@@ -341,13 +262,7 @@ fn etr_r_05_reject_only_turn_persists_empty_raw_tool_calls() {
 
 #[test]
 fn etr_r_06_partial_parallel_one_reject_one_repair_metadata_lists_all_call_ids() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(RecordingExecutor {
-            results: Mutex::new(Vec::new()),
-        }),
-        Arc::new(NoOpSummarizer),
-    );
+    let eng = AgentEngine::new();
     let h = new_session(&eng);
     submit_tool_use(
         &eng,
@@ -396,16 +311,11 @@ fn etr_r_06_partial_parallel_one_reject_one_repair_metadata_lists_all_call_ids()
     let tool_msgs = non_budget_tool_messages(&snapshot);
     assert_eq!(tool_msgs.len(), 2, "ETR-R-06 two tool messages");
     assert!(
-        tool_msgs[0]
-            .metadata
-            .get("call_id")
-            .and_then(|v| v.as_str())
-            == Some("c-ok"),
+        tool_msgs[0].metadata.call_id() == Some("c-ok"),
         "ETR-R-06 success tool first"
     );
     assert!(
-        tool_msgs[1].id.contains("tool-err-c-bad")
-            || tool_msgs[1].metadata.get("call_id").is_some(),
+        tool_msgs[1].id.contains("tool-err-c-bad") || tool_msgs[1].metadata.call_id().is_some(),
         "ETR-R-06 reject tool second"
     );
 }
@@ -414,13 +324,7 @@ fn etr_r_06_partial_parallel_one_reject_one_repair_metadata_lists_all_call_ids()
 
 #[test]
 fn etr_r_07_invalid_json_arguments_reject_empty_raw_tool_calls() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(RecordingExecutor {
-            results: Mutex::new(Vec::new()),
-        }),
-        Arc::new(NoOpSummarizer),
-    );
+    let eng = AgentEngine::new();
     let h = new_session(&eng);
     submit_tool_use(
         &eng,
@@ -448,13 +352,7 @@ fn etr_r_07_invalid_json_arguments_reject_empty_raw_tool_calls() {
 
 #[test]
 fn etr_r_08_unknown_tool_zzzzz_reject_empty_raw_tool_calls() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(RecordingExecutor {
-            results: Mutex::new(Vec::new()),
-        }),
-        Arc::new(NoOpSummarizer),
-    );
+    let eng = AgentEngine::new();
     let h = new_session(&eng);
     submit_tool_use(
         &eng,
@@ -486,14 +384,23 @@ fn etr_r_08_unknown_tool_zzzzz_reject_empty_raw_tool_calls() {
 
 #[test]
 fn etr_r_09_envelope_ingest_co_metadata_preserved_after_patch() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(RecordingExecutor {
-            results: Mutex::new(Vec::new()),
-        }),
-        Arc::new(NoOpSummarizer),
-    );
-    let h = new_session(&eng);
+    let eng = AgentEngine::new();
+    // ENC-300: this turn feeds DSML text, so the session declares Dsml
+    // (the default Structured config never mines body text).
+    let h = eng
+        .create_session(
+            vec![user_msg()],
+            enclave_test_agent_config_for(ToolCallFormat::Dsml),
+            SessionCapabilities {
+                summarization_allowed: false,
+                kv_fixed: false,
+                tool_result_budget_tokens: None,
+                ..Default::default()
+            },
+            serde_json::Value::Null,
+            io_large(),
+        )
+        .expect("valid config creates session");
     let _ = eng.next_action(&h);
     eng.submit_model_response(
         &h,
@@ -514,10 +421,7 @@ fn etr_r_09_envelope_ingest_co_metadata_preserved_after_patch() {
     let snapshot = h.integration_test_snapshot();
     let assistant = last_assistant_message(&snapshot);
     assert_eq!(
-        assistant
-            .metadata
-            .get("envelope_ingest")
-            .and_then(|v| v.as_str()),
+        assistant.metadata.envelope_ingest(),
         Some("reified"),
         "ETR-R-09 envelope_ingest"
     );
@@ -534,13 +438,7 @@ fn etr_r_09_envelope_ingest_co_metadata_preserved_after_patch() {
 
 #[test]
 fn etr_m_01_metadata_arguments_json_equals_execute_tools_record() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(RecordingExecutor {
-            results: Mutex::new(Vec::new()),
-        }),
-        Arc::new(NoOpSummarizer),
-    );
+    let eng = AgentEngine::new();
     let h = new_session(&eng);
     submit_tool_use(
         &eng,
@@ -576,13 +474,7 @@ fn etr_m_01_metadata_arguments_json_equals_execute_tools_record() {
 
 #[test]
 fn etr_m_02_rust_snapshot_gate_requires_engine_patch_not_kotlin_only() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(RecordingExecutor {
-            results: Mutex::new(Vec::new()),
-        }),
-        Arc::new(NoOpSummarizer),
-    );
+    let eng = AgentEngine::new();
     let h = new_session(&eng);
     submit_tool_use(
         &eng,
@@ -606,13 +498,7 @@ fn etr_m_02_rust_snapshot_gate_requires_engine_patch_not_kotlin_only() {
 
 #[test]
 fn etr_m_03_metadata_must_not_contain_web_seach_typo() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(RecordingExecutor {
-            results: Mutex::new(Vec::new()),
-        }),
-        Arc::new(NoOpSummarizer),
-    );
+    let eng = AgentEngine::new();
     let h = new_session(&eng);
     submit_tool_use(
         &eng,

@@ -1,70 +1,68 @@
 //! Session state machine (`AgentEngine`) — AGENT-017, AGENT-018 preflight via idle compaction.
 
+pub(super) mod compaction;
+mod context_refs;
 pub mod envelope_ingest;
+pub(super) mod finish;
 pub mod leaked_tool_recovery;
+pub(super) mod model_intake;
+pub(super) mod model_request;
 mod provider_tool_calls;
 mod state;
+pub(super) mod tool_results;
 pub use envelope_ingest::{ingest_model_response_envelopes, EnvelopeIngestOutcome};
 pub use leaked_tool_recovery::{resolve_model_turn_text, ModelTurnTextResolution};
-pub use state::{SessionHandle, SessionIoParams, SessionTestSnapshot};
+pub use state::{
+    EnginePhase, PendingToolTurn, SessionHandle, SessionIoParams, SessionTestSnapshot,
+};
 
-use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 
 use crate::action::AgentAction;
 use crate::agent_tool_budget::inject_tool_budget_into_session;
-use crate::artifact_finalize::{
-    record_artifact_progress_with_semantics, synthetic_finalize_calls_with_semantics,
-};
+use crate::artifact_finalize::synthetic_finalize_calls_with_semantics;
 use crate::budget::{
-    effective_threshold_tokens, effective_tool_result_budget_for_window,
-    effective_tool_spill_threshold_bytes, exceeds_hard_prompt_ceiling,
-    should_compact_at_token_threshold,
+    effective_tool_result_budget_for_window, effective_tool_spill_threshold_bytes,
+    exceeds_hard_prompt_ceiling,
 };
 use crate::catalog::ToolCatalog;
 use crate::compact::{
     apply_summary_result,
     artifact_snapshot::persist_artifact_snapshot,
     artifact_squash::extract_artifact_anchor,
-    compaction_pipeline_for_plan, default_compaction_pipeline, estimate_session_pressure,
-    history_snapshot::snapshot_history_range,
-    policy::build_compaction_plan,
-    tool_spill::{
-        activation_tools_from_retrieval_hint, spill_tool_messages_in_session,
-        spill_tool_result_if_needed,
+    compaction_pipeline_for_plan, estimate_session_pressure,
+    policy::{
+        apply_confirmation_gate, build_compaction_plan, mid_turn_stall_error,
+        ratio_threshold_tokens_for_plan, should_enter_compaction, FireConditionInputs,
+        MidTurnStallGate,
     },
-    CompactionContext, CompactionOutcome, CompactionPipeline, CompactionTier as _,
+    tool_spill::activation_tools_from_retrieval_hint,
+    CompactionContext, CompactionOutcome, CompactionTier as _,
 };
-use crate::context_store::{
-    insert_terminal_output, is_browsable_context_kind, ContextReference, ContextStore,
-};
-use crate::events::{AgentError, AgentEvent, CompactionEvent, CompactionTier, CompactionTrigger};
-use crate::file_context::condense_file_context;
-use crate::guardrails::{is_soft_failure_result_json, GuardrailState};
-use crate::host::{AgentSummarizer, AgentToolExecutor, AgentTransport};
-use crate::long_loop_policy::should_compact_for_long_loop;
+use crate::context_store::{ContextReference, ContextStore};
+use crate::events::{AgentError, AgentEvent, CompactionTier, CompactionTrigger};
+use crate::guardrails::GuardrailState;
 use crate::loop_metrics::{LoopMetrics, PendingWorkItem};
 use crate::manual_compact::ManualCompactResult;
 use crate::message::{AgentMessage, AgentRole, ToolCallRecord, ToolResultRecord};
 use crate::policy::resolve_context_policy;
-use crate::repair::{RepairOutcome, ToolRepairPipeline};
-use crate::request_pipeline::render_runtime_tool_view;
+
 use crate::session::{AgentConfig, AgentSession, SessionCapabilities};
-use crate::sidecar_builder::{ProviderContextSnapshot, SidecarBuilder};
+use crate::session_snapshot::{SessionSnapshot, SNAPSHOT_VERSION};
+use crate::sidecar_builder::SidecarBuilder;
 use crate::state_ledger::StateLedger;
-#[allow(unused_imports)]
-use crate::tool_context::build_tool_context_index;
-use crate::tool_context::build_tool_context_index_with_registry;
-use crate::tool_semantics::result_policy_for;
+use crate::tool_name::ToolName;
+use crate::tool_schema::ToolSchemaSet;
+use crate::tool_semantics::{ArtifactSquashSemantics, ToolSemanticsError};
+use crate::tool_universe::{merge_tool_names_deduped, ToolUniverse};
 use crate::transcript_revision::record_destructive_compaction_boundary;
-use crate::truncate::truncate_tool_result_json;
-use crate::turn_io::{FinishReason, ModelRequest, ModelResponse, RawToolCall, SummaryResult};
+use crate::turn_io::{FinishReason, ModelResponse, RawToolCall, SummaryResult};
 
-use state::{EnginePhase, InnerSession};
+use state::InnerSession;
 
-fn is_destructive_compaction_tier(tier: &CompactionTier) -> bool {
+pub(super) fn is_destructive_compaction_tier(tier: &CompactionTier) -> bool {
     matches!(
         tier,
         CompactionTier::Micro
@@ -74,143 +72,199 @@ fn is_destructive_compaction_tier(tier: &CompactionTier) -> bool {
     )
 }
 
-fn merge_active_tool_names(active_tool_names: &mut Vec<String>, names: impl IntoIterator<Item = String>) {
-    for name in names {
-        if !active_tool_names.iter().any(|existing| existing == &name) {
-            active_tool_names.push(name);
-        }
-    }
-}
-
-fn is_companion_callable_tool(
+/// Single decider for the discovery gate (ENC-303): whether `tool_name`
+/// carries a gate exemption, and if so whether it activates (merges into
+/// the active set). `None` means no exemption — plain active-set gating.
+pub(super) fn gate_exemption_for(
     discovery: &Option<crate::tool_semantics::ToolDiscoverySemantics>,
-    tool_name: &str,
-) -> bool {
+    tool_name: &ToolName,
+) -> Option<bool> {
     discovery
         .as_ref()
-        .map(|d| d.companion_callable_tools.iter().any(|n| n == tool_name))
-        .unwrap_or(false)
+        .and_then(|d| d.gate_exemption_for(tool_name))
+        .map(|exemption| exemption.activates)
 }
 
-fn activate_tools_for_spill_reference(
-    active_tool_names: &mut Vec<String>,
+pub(super) fn activate_tools_for_spill_reference(
+    universe: &mut ToolUniverse,
     result: &mut ToolResultRecord,
     reference: &ContextReference,
 ) {
-    let hinted = activation_tools_from_retrieval_hint(&reference.retrieval_hint);
-    merge_active_tool_names(active_tool_names, hinted.iter().cloned());
-    merge_active_tool_names(&mut result.activated_tool_names, hinted);
-}
-
-fn parse_tool_names_from_schema(schema_json: &str) -> Vec<String> {
-    let parsed: serde_json::Value = match serde_json::from_str(schema_json) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-    let Some(array) = parsed.as_array() else {
-        return Vec::new();
-    };
-    array
+    // Host-declared boundary names (retrieval-hint text): ToolName::new,
+    // no snake-splitting. Both merges now take ToolName directly (m3).
+    let hinted: Vec<ToolName> = activation_tools_from_retrieval_hint(&reference.retrieval_hint)
         .iter()
-        .filter_map(|entry| entry.get("name").and_then(|v| v.as_str()).map(String::from))
-        .collect()
-}
-
-/// Render an active-only schemas-JSON payload by filtering the registry by name.
-/// Preserves the order in `active_names`.
-fn render_active_schema_json(registry_json: &str, active_names: &[String]) -> String {
-    let parsed: serde_json::Value = match serde_json::from_str(registry_json) {
-        Ok(v) => v,
-        Err(_) => return "[]".to_string(),
-    };
-    let Some(array) = parsed.as_array() else {
-        return "[]".to_string();
-    };
-    let by_name: std::collections::HashMap<&str, &serde_json::Value> = array
-        .iter()
-        .filter_map(|entry| {
-            entry
-                .get("name")
-                .and_then(|v| v.as_str())
-                .map(|name| (name, entry))
-        })
+        .filter_map(|name| ToolName::new(name).ok())
         .collect();
-    let mut out = Vec::new();
-    for name in active_names {
-        if let Some(entry) = by_name.get(name.as_str()) {
-            out.push((*entry).clone());
-        } else {
-            // If the registry doesn't carry this tool, advertise a stub so the active set
-            // remains structurally consistent.
-            out.push(serde_json::json!({"name": name}));
-        }
-    }
-    serde_json::Value::Array(out).to_string()
+    // Session side: activation goes through the model (ENC-304 D5).
+    universe.activate(hinted.iter().cloned());
+    // Result-record side: keep merging into `activated_tool_names` as
+    // today (first-seen order, deduped) — through the same crate-private
+    // merge helper the model's `activate` uses (ENC-304 fix pass, s1).
+    merge_tool_names_deduped(&mut result.activated_tool_names, hinted);
 }
 
-fn inject_tool_budget_after_batch(
-    session: &mut InnerSession,
-    last_batch_tool_message_index: Option<usize>,
-) {
-    let meta = session.guardrails.tool_budget_snapshot(
-        &session.config,
-        &session.last_model_response_greedy_tool_names,
-    );
-    inject_tool_budget_into_session(
-        &mut session.session,
-        session.turn_index,
-        &meta,
-        last_batch_tool_message_index,
-    );
+/// Session state machine: hosts drive it exclusively through the polling surface
+/// (`next_action` / `submit_model_response` / `submit_tool_results` / `submit_summary`).
+///
+/// ENC-285 decision (documented once, here): the `AgentEngine<T, E, S>` generic port
+/// injection (`AgentTransport` / `AgentToolExecutor` / `AgentSummarizer` Arcs) was
+/// decorative DI — the fields were `#[allow(dead_code)]` and never invoked; the only
+/// in-repo callers of `complete_model_turn` / `execute_tools` / `summarize` were the
+/// UniFFI callback shims themselves. Hosts (Kotlin via UniFFI, native Rust) already
+/// drove the polling contract, so construction no longer takes undriven trait objects.
+/// The `host.rs` port traits, the `ffi::callbacks` shims, and the UniFFI callback
+/// interfaces were removed with the generics: no concrete future direct-driver is
+/// ticketed, and retaining them would preserve the same misleading execution model.
+/// The never-read stored `CompactionPipeline` (and its zero-caller `with_pipeline`
+/// constructor) went with the same change; per-turn compaction builds its pipeline
+/// from the plan via `compaction_pipeline_for_plan`.
+#[derive(Default)]
+pub struct AgentEngine {
+    _private: (),
 }
 
-/// Generic agent loop engine (desktop-ready traits; Android drives via `submit_*`).
-pub struct AgentEngine<T: AgentTransport, E: AgentToolExecutor, S: AgentSummarizer> {
-    #[allow(dead_code)]
-    transport: Arc<T>,
-    #[allow(dead_code)]
-    executor: Arc<E>,
-    #[allow(dead_code)]
-    summarizer: Arc<S>,
-    #[allow(dead_code)]
-    pipeline: Arc<CompactionPipeline>,
+/// Snapshot import gate 1 (ENC-305 fix pass, m5; extracted as a named
+/// validator by ENC-308 item 7): the format version must equal
+/// [`SNAPSHOT_VERSION`].
+fn validate_snapshot_version(version: u32) -> Result<(), ToolSemanticsError> {
+    if version != SNAPSHOT_VERSION {
+        return Err(ToolSemanticsError::InvalidSnapshot {
+            message: format!(
+                "unsupported snapshot version {version} (expected {SNAPSHOT_VERSION})"
+            ),
+        });
+    }
+    Ok(())
 }
 
-impl<T: AgentTransport, E: AgentToolExecutor, S: AgentSummarizer> AgentEngine<T, E, S> {
-    pub fn new(transport: Arc<T>, executor: Arc<E>, summarizer: Arc<S>) -> Self {
-        Self {
-            transport,
-            executor,
-            summarizer,
-            pipeline: Arc::new(default_compaction_pipeline()),
+/// Snapshot import gate 2 (ENC-305 fix pass, M1; extracted as a named
+/// validator by ENC-308 item 7): the (phase, pending) pair must be one
+/// construction can produce — `AwaitingModel` ⇒ `pending.call_model`,
+/// `AwaitingTools` ⇒ `pending.execute`, `AwaitingSummary` ⇒
+/// `pending.summary_req` AND `pending.summary_ctx`; `Idle` imposes no
+/// constraint. The incoherent pairs otherwise panic on the first
+/// `next_action` poll, so they are rejected here, never coerced. Pure
+/// over (phase, pending) so the rule is unit-testable directly,
+/// without JSON tampering.
+fn validate_snapshot_phase_coherence(
+    phase: EnginePhase,
+    pending: &PendingToolTurn,
+) -> Result<(), ToolSemanticsError> {
+    let incoherence = match phase {
+        EnginePhase::AwaitingModel if pending.call_model.is_none() => {
+            Some("phase AwaitingModel requires pending.call_model to be present")
         }
+        EnginePhase::AwaitingTools if pending.execute.is_none() => {
+            Some("phase AwaitingTools requires pending.execute to be present")
+        }
+        EnginePhase::AwaitingSummary if pending.summary_req.is_none() => {
+            Some("phase AwaitingSummary requires pending.summary_req to be present")
+        }
+        EnginePhase::AwaitingSummary if pending.summary_ctx.is_none() => {
+            Some("phase AwaitingSummary requires pending.summary_ctx to be present")
+        }
+        _ => None,
+    };
+    match incoherence {
+        Some(message) => Err(ToolSemanticsError::InvalidSnapshot {
+            message: message.to_string(),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Snapshot import gate 3 (ENC-305 fix pass, M3; extracted as a named
+/// validator by ENC-308 item 7): the context store must satisfy its
+/// restore invariants ([`ContextStore::validate_restored`]). The store
+/// owns the invariants and their error; the minted-ID grammar stays
+/// with the sidecar builder that mints the IDs, and a failure maps
+/// onto the snapshot error this boundary already returns.
+fn validate_snapshot_context_store(context_store: &ContextStore) -> Result<(), ToolSemanticsError> {
+    context_store
+        .validate_restored(crate::sidecar_builder::minted_id_sequence)
+        .map_err(|error| ToolSemanticsError::InvalidSnapshot {
+            message: error.to_string(),
+        })
+}
+
+/// Snapshot import gate 4 (extracted by ENC-308 item 7): build the
+/// session's tool world from the snapshot and reset the stored
+/// config/io exactly as `create_session` leaves them. The semantics
+/// are taken into the universe (`mem::take` leaves the agnostic
+/// default, as `ToolSemanticsConfig::default()` IS the agnostic
+/// bundle — ENC-305 fix pass, m7), the catalog is defaulted, the
+/// captured active set replaces the built universe's initial active
+/// set via `restore_active`, and the io carries the empty schema set
+/// (the live schema data is the universe's).
+fn restore_snapshot_tool_world(
+    config: &mut AgentConfig,
+    schemas: ToolSchemaSet,
+    active_tool_names: Vec<ToolName>,
+    provider: String,
+    context_window_tokens: u32,
+    system_prompt: String,
+) -> Result<(ToolUniverse, SessionIoParams), ToolSemanticsError> {
+    let semantics = std::mem::take(&mut config.tool_semantics);
+    config.tool_catalog = ToolCatalog::default();
+    let mut universe = ToolUniverse::build(schemas, semantics)?;
+    universe.restore_active(active_tool_names);
+    let io = SessionIoParams {
+        provider,
+        context_window_tokens,
+        schemas: ToolSchemaSet::from_entries(Vec::new()),
+        system_prompt,
+    };
+    Ok((universe, io))
+}
+
+impl AgentEngine {
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    pub fn with_pipeline(
-        transport: Arc<T>,
-        executor: Arc<E>,
-        summarizer: Arc<S>,
-        pipeline: Arc<CompactionPipeline>,
-    ) -> Self {
-        Self {
-            transport,
-            executor,
-            summarizer,
-            pipeline,
-        }
-    }
-
+    /// Fallible (ENC-297 J1): fails on invalid struct-literal / serde
+    /// configs (duplicate tool names, alias collisions) instead of running
+    /// the session with a stale or empty catalog. ENC-299 D4 also fails
+    /// session creation when a semantics section references a tool that is
+    /// neither a catalog tool nor an active schema
+    /// ([`ToolSemanticsError::UnknownToolReference`]). ENC-304: both
+    /// validations live inside [`ToolUniverse::build`]. Returns
+    /// [`ToolSemanticsError`] so every caller decides how to surface it.
     pub fn create_session(
         &self,
         initial_messages: Vec<AgentMessage>,
         mut config: AgentConfig,
         capabilities: SessionCapabilities,
-        session_context: serde_json::Value,
-        io: SessionIoParams,
-    ) -> SessionHandle {
+        session_context: impl Into<crate::session::SessionContext>,
+        mut io: SessionIoParams,
+    ) -> Result<SessionHandle, ToolSemanticsError> {
         config
             .apply_policy_tier_defaults(capabilities.context_policy_tier, io.context_window_tokens);
-        config.prepare_tool_semantics(&io);
+        // ENC-304 D3 (completed by the fix pass, M3): the session's tool
+        // world is built once here, CONSUMING the boundary inputs
+        // (`io.schemas` + `config.tool_semantics`); `ToolUniverse::build`
+        // owns the ENC-297 structural validation (via
+        // `ToolCatalog::from_semantics`) and the ENC-299 D4 referential
+        // validation that used to run inline here, in the same order, so
+        // error precedence for previously-rejected inputs is unchanged.
+        // An invalid literal config fails session creation; no live
+        // session exists on error.
+        //
+        // The stored config/io tool fields are boundary-input shape only
+        // after this point: they are reset to the empty set / agnostic
+        // semantics / default catalog below, and the universe is the
+        // session's single live source of tool data. Consumers that take
+        // `&AgentConfig` (guardrails, compaction tiers) are fed an
+        // effective config derived from the universe at the dispatch
+        // boundary (`InnerSession::effective_tool_config`), never the
+        // stored copies.
+        let schemas = std::mem::replace(&mut io.schemas, ToolSchemaSet::from_entries(Vec::new()));
+        // `mem::take`: `ToolSemanticsConfig::default()` IS the agnostic
+        // bundle, matching import_snapshot's spelling (ENC-305 fix pass, m7).
+        let semantics = std::mem::take(&mut config.tool_semantics);
+        config.tool_catalog = ToolCatalog::default();
+        let universe = ToolUniverse::build(schemas, semantics)?;
         let mut state_ledger = StateLedger::default();
         if config.enable_state_ledger {
             for message in &initial_messages {
@@ -220,21 +274,14 @@ impl<T: AgentTransport, E: AgentToolExecutor, S: AgentSummarizer> AgentEngine<T,
         }
 
         let initial_msg_count = initial_messages.len() as u32;
-        let initial_active_tool_names_source = io.tools_schema_json.clone();
-        let pending_work_items = session_context
-            .get("pending_work")
-            .and_then(|value| value.as_array())
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.as_str())
-                    .map(|text| PendingWorkItem {
-                        text: text.to_string(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        SessionHandle {
+        let session_context = session_context.into();
+        let pending_work_items: Vec<PendingWorkItem> = session_context
+            .pending_work
+            .clone()
+            .into_iter()
+            .map(|text| PendingWorkItem { text })
+            .collect();
+        Ok(SessionHandle {
             inner: Arc::new(Mutex::new(InnerSession {
                 session: AgentSession::new(initial_messages, session_context),
                 config,
@@ -247,34 +294,221 @@ impl<T: AgentTransport, E: AgentToolExecutor, S: AgentSummarizer> AgentEngine<T,
                     ..LoopMetrics::default()
                 },
                 phase: EnginePhase::Idle,
-                pending_call_model: None,
-                pending_execute: None,
-                pending_execute_skip_guardrail_count: false,
-                pending_auto_finalize_finish: false,
-                pending_finalize_after_tool_stop: false,
-                pending_summary_req: None,
-                pending_summary_ctx: None,
+                pending: PendingToolTurn {
+                    call_model: None,
+                    execute: None,
+                    execute_skip_guardrail_count: false,
+                    auto_finalize_finish: false,
+                    finalize_after_tool_stop: false,
+                    summary_req: None,
+                    summary_ctx: None,
+                    ..PendingToolTurn::default()
+                },
                 context_store: ContextStore::default(),
                 state_ledger,
-                pending_tool_turn_parallel: 0,
-                pending_reject_count_this_turn: 0,
                 model_requests_this_turn: 0,
                 events: Vec::new(),
                 turn_index: 0,
                 cancelled: false,
                 terminal_action: None,
                 last_model_response_greedy_tool_names: Vec::new(),
-                pending_artifact_ids: HashSet::new(),
                 tools_blocked_nudges_this_turn: 0,
-                pending_tool_turn_request_order: Vec::new(),
-                pending_reject_tool_by_call_id: HashMap::new(),
-                active_tool_names: parse_tool_names_from_schema(&initial_active_tool_names_source),
+                universe,
                 sidecar_builder: SidecarBuilder::new(),
-                compaction_passes_this_turn: 0,
-                destructive_tiers_this_turn: 0,
-                suppress_summary_tier: false,
+                compaction: compaction::CompactionState::new(),
             })),
+        })
+    }
+
+    /// Export the session's full restorable state as a typed
+    /// [`SessionSnapshot`] (ENC-305 D6): an infallible projection from
+    /// the locked `InnerSession`. Tool data is sourced from the universe
+    /// (the live tool world): `config` is the effective config, so the
+    /// snapshot is self-describing, and `schemas` / `active_tool_names`
+    /// are the universe's entries and live active set. The io triple
+    /// comes from the stored `io` (whose schema set was consumed at
+    /// construction and holds no live data).
+    pub fn export_snapshot(&self, handle: &SessionHandle) -> SessionSnapshot {
+        let g = handle.lock_inner();
+        let effective_config = g.effective_tool_config();
+        // ENC-305 fix pass (m4): `InnerSession` is destructured by
+        // reference WITHOUT `..`, so adding a field to it is a compile
+        // error here until that field gets a snapshot decision. The
+        // three non-verbatim sources are bound explicitly:
+        // - `_stored_config`: NOT exported — the snapshot carries the
+        //   effective config (computed above from the universe).
+        // - `io`: consumed piecemeal as the restorable triple below;
+        //   its stored `schemas` holds no live data (consumed into the
+        //   universe at construction).
+        // - `universe`: consumed piecemeal as `schemas` +
+        //   `active_tool_names` below (plus the effective config's tool
+        //   fields above).
+        // - `compaction` (ENC-306 field): exported as its three
+        //   counter/flag values via the accessors; import rebuilds it
+        //   with `CompactionState::restore`.
+        let InnerSession {
+            session,
+            config: _stored_config,
+            capabilities,
+            io,
+            guardrails,
+            loop_metrics,
+            phase,
+            pending,
+            context_store,
+            state_ledger,
+            model_requests_this_turn,
+            events,
+            turn_index,
+            cancelled,
+            terminal_action,
+            last_model_response_greedy_tool_names,
+            tools_blocked_nudges_this_turn,
+            universe,
+            sidecar_builder,
+            compaction,
+        } = &*g;
+        SessionSnapshot {
+            version: SNAPSHOT_VERSION,
+            session: session.clone(),
+            config: effective_config,
+            capabilities: capabilities.clone(),
+            provider: io.provider.clone(),
+            context_window_tokens: io.context_window_tokens,
+            system_prompt: io.system_prompt.clone(),
+            schemas: universe.schemas().clone(),
+            active_tool_names: universe.active_names().to_vec(),
+            context_store: context_store.clone(),
+            state_ledger: state_ledger.clone(),
+            guardrails: guardrails.clone(),
+            loop_metrics: loop_metrics.clone(),
+            phase: *phase,
+            pending: pending.clone(),
+            sidecar_builder: sidecar_builder.clone(),
+            model_requests_this_turn: *model_requests_this_turn,
+            events: events.clone(),
+            turn_index: *turn_index,
+            cancelled: *cancelled,
+            terminal_action: terminal_action.clone(),
+            last_model_response_greedy_tool_names: last_model_response_greedy_tool_names.clone(),
+            tools_blocked_nudges_this_turn: *tools_blocked_nudges_this_turn,
+            compaction_passes_this_turn: compaction.passes_this_turn(),
+            destructive_tiers_this_turn: compaction.destructive_tiers_this_turn(),
+            suppress_summary_tier: compaction.suppress_summary_tier(),
         }
+    }
+
+    /// Import a [`SessionSnapshot`] as a live session (ENC-305 D6).
+    ///
+    /// Validation is EXACTLY construction's, plus the snapshot-only
+    /// coherence gates (ENC-305 fix pass, M1/M3/m5; the gates are the
+    /// `validate_snapshot_*` / `restore_snapshot_tool_world` functions
+    /// since ENC-308 item 7), all BEFORE the
+    /// `InnerSession` is assembled — an incoherent snapshot is rejected
+    /// with [`ToolSemanticsError::InvalidSnapshot`], never coerced:
+    /// - `version` must equal [`SNAPSHOT_VERSION`];
+    /// - the (phase, pending) pair must be one construction can
+    ///   produce (`AwaitingModel` ⇒ `pending.call_model`,
+    ///   `AwaitingTools` ⇒ `pending.execute`, `AwaitingSummary` ⇒
+    ///   `pending.summary_req` AND `pending.summary_ctx`; `Idle`
+    ///   imposes no constraint) — the incoherent pairs otherwise panic
+    ///   on the first `next_action` poll;
+    /// - the context store must satisfy its restore invariants
+    ///   ([`ContextStore::validate_restored`]).
+    ///
+    /// The snapshot's schemas and the semantics carried by its config
+    /// then go through [`ToolUniverse::build`], and the captured active
+    /// set replaces the built universe's initial active set via
+    /// `restore_active`. Stored config/io are reset exactly as
+    /// `create_session` leaves them (semantics taken into the universe
+    /// — `mem::take` leaves the agnostic default, as
+    /// `ToolSemanticsConfig::default()` IS the agnostic bundle —
+    /// catalog defaulted, io schemas the empty set). The `InnerSession`
+    /// is assembled DIRECTLY from the snapshot: no ledger re-seeding,
+    /// no counter resets.
+    pub fn import_snapshot(
+        &self,
+        snapshot: SessionSnapshot,
+    ) -> Result<SessionHandle, ToolSemanticsError> {
+        let SessionSnapshot {
+            version,
+            session,
+            mut config,
+            capabilities,
+            provider,
+            context_window_tokens,
+            system_prompt,
+            schemas,
+            active_tool_names,
+            context_store,
+            state_ledger,
+            guardrails,
+            loop_metrics,
+            phase,
+            pending,
+            sidecar_builder,
+            model_requests_this_turn,
+            events,
+            turn_index,
+            cancelled,
+            terminal_action,
+            last_model_response_greedy_tool_names,
+            tools_blocked_nudges_this_turn,
+            compaction_passes_this_turn,
+            destructive_tiers_this_turn,
+            suppress_summary_tier,
+        } = snapshot;
+        // The gates are named validators (ENC-308 item 7), called in
+        // the order the fix pass established them.
+        // m5: the format version gate.
+        validate_snapshot_version(version)?;
+        // m6: apply the policy-tier defaults FIRST, mirroring
+        // create_session's ordering (defaults before the universe
+        // build). Idempotent for genuine snapshots — their effective
+        // config was already tiered at creation — but a host-assembled
+        // snapshot must not silently run un-tiered.
+        config.apply_policy_tier_defaults(capabilities.context_policy_tier, context_window_tokens);
+        // M1: (phase, pending) coherence. Never coerce.
+        validate_snapshot_phase_coherence(phase, &pending)?;
+        // M3: context-store restore invariants.
+        validate_snapshot_context_store(&context_store)?;
+        // Universe build + active-set restore + stored config/io reset.
+        let (universe, io) = restore_snapshot_tool_world(
+            &mut config,
+            schemas,
+            active_tool_names,
+            provider,
+            context_window_tokens,
+            system_prompt,
+        )?;
+        Ok(SessionHandle {
+            inner: Arc::new(Mutex::new(InnerSession {
+                session,
+                config,
+                capabilities,
+                io,
+                guardrails,
+                loop_metrics,
+                phase,
+                pending,
+                context_store,
+                state_ledger,
+                model_requests_this_turn,
+                events,
+                turn_index,
+                cancelled,
+                terminal_action,
+                last_model_response_greedy_tool_names,
+                tools_blocked_nudges_this_turn,
+                universe,
+                sidecar_builder,
+                compaction: compaction::CompactionState::restore(
+                    compaction_passes_this_turn,
+                    destructive_tiers_this_turn,
+                    suppress_summary_tier,
+                ),
+            })),
+        })
     }
 
     pub fn next_action(&self, handle: &SessionHandle) -> AgentAction {
@@ -289,15 +523,15 @@ impl<T: AgentTransport, E: AgentToolExecutor, S: AgentSummarizer> AgentEngine<T,
         match g.phase {
             EnginePhase::AwaitingModel => {
                 return AgentAction::CallModel(
-                    g.pending_call_model.clone().expect("awaiting model"),
+                    g.pending.call_model.clone().expect("awaiting model"),
                 );
             }
             EnginePhase::AwaitingTools => {
-                let calls = g.pending_execute.clone().expect("awaiting tools");
+                let calls = g.pending.execute.clone().expect("awaiting tools");
                 return AgentAction::ExecuteTools(calls);
             }
             EnginePhase::AwaitingSummary => {
-                let req = g.pending_summary_req.clone().expect("awaiting summary");
+                let req = g.pending.summary_req.clone().expect("awaiting summary");
                 return AgentAction::RequestSummary(req);
             }
             EnginePhase::Idle => {}
@@ -329,22 +563,30 @@ impl<T: AgentTransport, E: AgentToolExecutor, S: AgentSummarizer> AgentEngine<T,
         g.phase = EnginePhase::Idle;
         g.guardrails.reset_model_api_failures();
         let allow_tool_call = g
-            .pending_call_model
+            .pending
+            .call_model
             .as_ref()
             .map(|request| request.allow_tool_call)
             .unwrap_or(true);
-        g.pending_call_model = None;
+        g.pending.call_model = None;
 
-        let semantics = g.config.tool_semantics.clone();
-        let catalog = ToolCatalog::from_semantics(&semantics)
-            .unwrap_or_else(|_| ToolCatalog::from_specs(Vec::new()));
+        // ENC-286 slice 5: the catalog is built once here and passed into the
+        // repair stage (previously cloned + rebuilt per tool call).
+        // ENC-304: these clones come from the session's tool universe —
+        // the live tool world; the stored config's tool fields were
+        // consumed at construction and hold no live data.
+        let semantics = g.universe.semantics().clone();
+        let catalog = g.universe.catalog().clone();
         let (ingest_outcome, merged_tool_calls) = ingest_model_response_envelopes(
+            g.config.tool_call_format,
             response.assistant_text.as_deref(),
             &response.tool_calls,
             allow_tool_call,
             &catalog,
             &semantics,
         );
+        // FRG-47 staging: each ingest arm is a stage fn; this match only
+        // dispatches on the returned decision and owns phase/emit behavior.
         let (assistant_content, ingest_metadata) = match &ingest_outcome {
             EnvelopeIngestOutcome::NoMarkers => {
                 g.guardrails.reset_envelope_parse_failures();
@@ -367,39 +609,11 @@ impl<T: AgentTransport, E: AgentToolExecutor, S: AgentSummarizer> AgentEngine<T,
                 visible_assistant_text,
                 error_json_for_model,
             } => {
-                g.guardrails.record_envelope_parse_failure();
-                let assistant_id = format!(
-                    "a{}",
-                    g.session
-                        .messages
-                        .iter()
-                        .filter(|message| message.role == AgentRole::Assistant)
-                        .count()
+                Self::intake_parse_failed(
+                    &mut g,
+                    visible_assistant_text.clone(),
+                    error_json_for_model.clone(),
                 );
-                let assistant_id_clone = assistant_id.clone();
-                g.session.messages.push(AgentMessage {
-                    id: assistant_id,
-                    role: AgentRole::Assistant,
-                    content: visible_assistant_text.clone(),
-                    metadata: json!({ "envelope_ingest": "failed" }),
-                });
-                if g.config.enable_state_ledger {
-                    if let Some(message) = g.session.messages.last().cloned() {
-                        g.state_ledger.observe_assistant_message(&message);
-                    }
-                }
-                g.session.messages.push(AgentMessage {
-                    id: format!("tool-err-envelope-{assistant_id_clone}"),
-                    role: AgentRole::Tool,
-                    content: error_json_for_model.clone(),
-                    metadata: json!({ "envelope_parse_failure": true }),
-                });
-                let cfg = g.config.clone();
-                g.guardrails.count_tool_executed(1);
-                g.guardrails
-                    .on_tool_turn_finished(&cfg, 1, true, false, false, "agent_engine");
-                let last_tool_idx = g.session.messages.len().checked_sub(1);
-                inject_tool_budget_after_batch(&mut g, last_tool_idx);
                 return;
             }
             EnvelopeIngestOutcome::ToolsBlocked {
@@ -407,280 +621,51 @@ impl<T: AgentTransport, E: AgentToolExecutor, S: AgentSummarizer> AgentEngine<T,
                 visible_assistant_text,
                 user_fallback_text,
             } => {
-                let assistant_id = format!(
-                    "a{}",
-                    g.session
-                        .messages
-                        .iter()
-                        .filter(|message| message.role == AgentRole::Assistant)
-                        .count()
-                );
-                let can_nudge = g.tools_blocked_nudges_this_turn == 0
-                    && g.model_requests_this_turn < g.config.max_model_requests_per_turn;
-
-                if !can_nudge {
-                    g.session.messages.push(AgentMessage {
-                        id: assistant_id,
-                        role: AgentRole::Assistant,
-                        content: user_fallback_text.clone(),
-                        metadata: json!({ "tools_blocked_fallback": true }),
-                    });
-                    if g.config.enable_state_ledger {
-                        if let Some(message) = g.session.messages.last().cloned() {
-                            g.state_ledger.observe_assistant_message(&message);
-                        }
-                    }
-                    g.emit(AgentEvent::VisibleAssistantText {
-                        text: user_fallback_text.clone(),
-                    });
-                    // The fallback text is the final user-facing answer for this turn.
-                    // The provider finish reason may be ToolUse/Other for the blocked
-                    // attempt; finishing with it would fail the loop after a graceful
-                    // fallback, so force Stop semantics.
-                    g.finish_after_model_stop(FinishReason::Stop);
-                    return;
-                }
-
-                let assistant_id_clone = assistant_id.clone();
-                g.session.messages.push(AgentMessage {
-                    id: assistant_id,
-                    role: AgentRole::Assistant,
-                    content: visible_assistant_text.clone(),
-                    metadata: json!({ "envelope_ingest": "tools_blocked" }),
-                });
-                if g.config.enable_state_ledger {
-                    if let Some(message) = g.session.messages.last().cloned() {
-                        g.state_ledger.observe_assistant_message(&message);
+                match Self::intake_tools_blocked(
+                    &mut g,
+                    visible_assistant_text.clone(),
+                    user_fallback_text.clone(),
+                    nudge_json_for_model.clone(),
+                ) {
+                    model_intake::ToolsBlockedEffect::Nudged => return,
+                    model_intake::ToolsBlockedEffect::FallbackFinished => {
+                        // The fallback text is the final user-facing answer for this turn.
+                        // The provider finish reason may be ToolUse/Other for the blocked
+                        // attempt; finishing with it would fail the loop after a graceful
+                        // fallback, so force Stop semantics.
+                        g.finish_after_model_stop(FinishReason::Stop);
+                        return;
                     }
                 }
-                g.session.messages.push(AgentMessage {
-                    id: format!("tool-nudge-tools-blocked-{assistant_id_clone}"),
-                    role: AgentRole::Tool,
-                    content: nudge_json_for_model.clone(),
-                    metadata: json!({ "tools_blocked_nudge": true }),
-                });
-                let last_tool_idx = g.session.messages.len().checked_sub(1);
-                inject_tool_budget_after_batch(&mut g, last_tool_idx);
-                g.tools_blocked_nudges_this_turn += 1;
-                g.guardrails.reset_envelope_parse_failures();
-                return;
             }
         };
 
-        let assistant_id = format!(
-            "a{}",
-            g.session
-                .messages
-                .iter()
-                .filter(|message| message.role == AgentRole::Assistant)
-                .count()
+        Self::push_assistant_message(
+            &mut g,
+            &merged_tool_calls,
+            assistant_content,
+            ingest_metadata,
+            response.provider_reasoning_content.as_deref(),
         );
-        let mut metadata = json!({ "raw_tool_calls": [] });
-        if !ingest_metadata.is_null() {
-            if let Some(obj) = metadata.as_object_mut() {
-                if let Some(ingest_obj) = ingest_metadata.as_object() {
-                    for (k, v) in ingest_obj {
-                        obj.insert(k.clone(), v.clone());
-                    }
-                }
-            }
-        }
-        if let Some(reasoning_content) = response
-            .provider_reasoning_content
-            .as_deref()
-            .filter(|content| !content.is_empty())
-        {
-            if let Some(obj) = metadata.as_object_mut() {
-                obj.insert(
-                    "provider_reasoning".to_string(),
-                    json!({ "reasoning_content": reasoning_content }),
-                );
-            }
-        }
-        g.session.messages.push(AgentMessage {
-            id: assistant_id,
-            role: AgentRole::Assistant,
-            content: assistant_content,
-            metadata,
-        });
-        if g.config.enable_state_ledger {
-            if let Some(message) = g.session.messages.last().cloned() {
-                g.state_ledger.observe_assistant_message(&message);
-            }
-        }
-
-        // Emit after_model_response only when there are tool calls (model returned with tools)
-        if g.config.enable_loop_hooks
-            && g.capabilities.lifecycle_hooks_supported
-            && !merged_tool_calls.is_empty()
-        {
-            g.emit(AgentEvent::HookInvoked {
-                checkpoint: "after_model_response".into(),
-            });
-        }
-
-        g.last_model_response_greedy_tool_names = merged_tool_calls
-            .iter()
-            .map(|c| normalize_tool_name_hint(&c.name))
-            .collect();
 
         if merged_tool_calls.is_empty() {
             g.finish_after_model_stop(response.finish_reason);
             return;
         }
 
-        let mut repaired: Vec<ToolCallRecord> = Vec::new();
-        let mut rejects = 0usize;
-        let parallel = merged_tool_calls.len();
-        g.pending_tool_turn_request_order = merged_tool_calls.clone();
-        g.pending_reject_tool_by_call_id.clear();
+        g.pending.tool_turn_request_order = merged_tool_calls.clone();
+        g.pending.reject_tool_by_call_id.clear();
 
-        for raw in &merged_tool_calls {
-            // Tool-discovery guard: reject any call whose tool name is not part of the
-            // currently active set (the discovery tool itself is always callable).
-            // Only enforce when active_tool_names has actually been initialized — empty
-            // active set means the host has not opted into the new contract yet.
-            let discovery = g.config.tool_semantics.discovery.clone();
-            let discovery_name = discovery.as_ref().map(|d| d.tool_name.as_str());
-            let discovery_always_callable = discovery
-                .as_ref()
-                .map(|d| d.always_callable && raw.name == d.tool_name)
-                .unwrap_or(false);
-            let companion_callable = is_companion_callable_tool(&discovery, &raw.name);
-            if companion_callable {
-                merge_active_tool_names(&mut g.active_tool_names, [raw.name.clone()]);
-            }
-            let callable_now = !g.active_tool_names.is_empty()
-                && (g.active_tool_names.iter().any(|n| n == &raw.name)
-                    || discovery_always_callable
-                    || companion_callable);
-            if !g.active_tool_names.is_empty() && !callable_now {
-                let ti = g.turn_index;
-                g.emit(AgentEvent::ToolSoftFailure {
-                    tool_name: raw.name.clone(),
-                    turn_index: ti,
-                });
-                let mut available = g.active_tool_names.clone();
-                if let Some(name) = discovery_name {
-                    if !available.iter().any(|n| n == name) {
-                        available.insert(0, name.to_string());
-                    }
-                }
-                let error = if let Some(name) = discovery_name {
-                    format!("Tool '{}' is not active. Call {name} first.", raw.name)
-                } else {
-                    format!("Tool '{}' is not active.", raw.name)
-                };
-                let err = serde_json::json!({
-                    "error": error,
-                    "available_tools": available,
-                })
-                .to_string();
-                let call_id = raw.id.clone().unwrap_or_else(|| "noid".into());
-                g.pending_reject_tool_by_call_id.insert(
-                    call_id.clone(),
-                    AgentMessage {
-                        id: format!("tool-err-{call_id}"),
-                        role: AgentRole::Tool,
-                        content: err,
-                        metadata: json!({"call_id": call_id}),
-                    },
-                );
-                rejects += 1;
-                continue;
-            }
-            let semantics = g.config.tool_semantics.clone();
-            let (outcome, evs) = match ToolCatalog::from_semantics(&semantics) {
-                Ok(catalog) => {
-                    ToolRepairPipeline::repair_with_semantics(raw, &catalog, &semantics)
-                }
-                Err(_) => (
-                    RepairOutcome::Reject {
-                        error_json_for_model: serde_json::json!({
-                            "error": format!("Tool '{}' is not configured.", raw.name),
-                        })
-                        .to_string(),
-                    },
-                    Vec::new(),
-                ),
-            };
-            for ev in evs {
-                g.emit(ev);
-            }
-            match outcome {
-                RepairOutcome::Repaired(mut rec) => {
-                    if g.config.default_tool_timeout_ms.is_some() {
-                        rec.attempt_metadata = Some(crate::message::ToolAttemptMetadata {
-                            attempt_index: g.turn_index + 1,
-                            attempts_remaining: Some(
-                                g.config
-                                    .tool_retry_limit
-                                    .saturating_sub(g.turn_index)
-                                    .saturating_sub(1),
-                            ),
-                            timeout_ms: g.config.default_tool_timeout_ms,
-                            policy_denied: false,
-                            requires_prior_read: g.config.require_read_before_edit,
-                        });
-                    }
-                    repaired.push(rec);
-                }
-                RepairOutcome::Reject {
-                    error_json_for_model,
-                } => {
-                    let ti = g.turn_index;
-                    g.emit(AgentEvent::ToolSoftFailure {
-                        tool_name: raw.name.clone(),
-                        turn_index: ti,
-                    });
-                    let call_id = raw.id.clone().unwrap_or_else(|| "noid".into());
-                    g.pending_reject_tool_by_call_id.insert(
-                        call_id.clone(),
-                        AgentMessage {
-                            id: format!("tool-err-{call_id}"),
-                            role: AgentRole::Tool,
-                            content: error_json_for_model,
-                            metadata: json!({"call_id": call_id}),
-                        },
-                    );
-                    rejects += 1;
-                }
-                RepairOutcome::Suggest {
-                    original,
-                    closest_name,
-                } => {
-                    let ti = g.turn_index;
-                    g.emit(AgentEvent::ToolSoftFailure {
-                        tool_name: raw.name.clone(),
-                        turn_index: ti,
-                    });
-                    let err = serde_json::json!({
-                        "error": format!("Ambiguous tool '{original}' (closest '{closest_name}')"),
-                        "available_tools": ToolCatalog::from_semantics(&g.config.tool_semantics)
-                            .map(|catalog| {
-                                catalog
-                                    .all()
-                                    .iter()
-                                    .map(|tool| tool.name.clone())
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default(),
-                    })
-                    .to_string();
-                    let call_id = raw.id.clone().unwrap_or_else(|| "noid".into());
-                    g.pending_reject_tool_by_call_id.insert(
-                        call_id.clone(),
-                        AgentMessage {
-                            id: format!("tool-err-{call_id}"),
-                            role: AgentRole::Tool,
-                            content: err,
-                            metadata: json!({"call_id": call_id}),
-                        },
-                    );
-                    rejects += 1;
-                }
-            }
+        // FRG-47 stage: the repair/discovery loop returns a decision payload;
+        // the dispatch owns emit ordering and every phase write below.
+        let outcome = Self::intake_repair(&mut g, &merged_tool_calls, &catalog, &semantics);
+        for ev in outcome.events {
+            g.emit(ev);
         }
+        g.pending.reject_tool_by_call_id = outcome.reject_by_call_id;
+        let repaired = outcome.repaired;
+        let parallel = outcome.parallel;
+        let rejects = outcome.rejects;
 
         if !merged_tool_calls.is_empty() {
             provider_tool_calls::patch_last_assistant_raw_tool_calls(
@@ -695,7 +680,7 @@ impl<T: AgentTransport, E: AgentToolExecutor, S: AgentSummarizer> AgentEngine<T,
         if !repaired.is_empty() {
             if g.config.long_loop.max_tool_turns < g.config.max_turns
                 && crate::long_loop_policy::should_stop_tool_rounds(
-                    &g.config,
+                    &g.effective_tool_config(),
                     g.guardrails.tool_calls_executed,
                     &g.last_model_response_greedy_tool_names,
                 )
@@ -711,12 +696,12 @@ impl<T: AgentTransport, E: AgentToolExecutor, S: AgentSummarizer> AgentEngine<T,
                     g.state_ledger.observe_tool_call(call);
                 }
             }
-            g.pending_tool_turn_parallel = parallel;
-            g.pending_reject_count_this_turn = rejects;
-            g.pending_execute = Some(repaired);
-            g.pending_execute_skip_guardrail_count = false;
-            g.pending_auto_finalize_finish = false;
-            g.pending_finalize_after_tool_stop =
+            g.pending.tool_turn_parallel = parallel;
+            g.pending.reject_count_this_turn = rejects;
+            g.pending.execute = Some(repaired);
+            g.pending.execute_skip_guardrail_count = false;
+            g.pending.auto_finalize_finish = false;
+            g.pending.finalize_after_tool_stop =
                 matches!(response.finish_reason, FinishReason::Stop);
 
             match g.run_compaction_pass(CompactionTrigger::MidTurn) {
@@ -736,27 +721,9 @@ impl<T: AgentTransport, E: AgentToolExecutor, S: AgentSummarizer> AgentEngine<T,
             return;
         }
 
-        // Reject-only synthetic turn
-        let cfg = g.config.clone();
-        g.guardrails.count_tool_executed(rejects as u32);
-        g.guardrails.on_tool_turn_finished(
-            &cfg,
-            parallel,
-            parallel > 0,
-            false,
-            false,
-            "agent_engine",
-        );
-        let mut last_tool_idx = None;
-        for raw in std::mem::take(&mut g.pending_tool_turn_request_order) {
-            let call_id = raw.id.clone().unwrap_or_else(|| "noid".into());
-            if let Some(message) = g.pending_reject_tool_by_call_id.remove(&call_id) {
-                g.session.messages.push(message);
-                last_tool_idx = Some(g.session.messages.len() - 1);
-            }
-        }
-        g.pending_reject_tool_by_call_id.clear();
-        inject_tool_budget_after_batch(&mut g, last_tool_idx);
+        // Reject-only synthetic turn: the stage applies counts, flush, and
+        // budget; the phase is already Idle so the dispatch just returns.
+        Self::intake_flush_rejects(&mut g, parallel, rejects);
     }
 
     pub fn submit_model_turn_failure(
@@ -778,7 +745,10 @@ impl<T: AgentTransport, E: AgentToolExecutor, S: AgentSummarizer> AgentEngine<T,
         }
 
         if report.error_class == crate::model_api_retry::ModelApiErrorClass::Permanent {
-            let attempts = g.guardrails.consecutive_model_api_failures.saturating_add(1);
+            let attempts = g
+                .guardrails
+                .consecutive_model_api_failures
+                .saturating_add(1);
             g.set_terminal(AgentAction::Failed(AgentError::ModelApiUnavailable {
                 message: report.message.clone(),
                 attempts,
@@ -818,7 +788,7 @@ impl<T: AgentTransport, E: AgentToolExecutor, S: AgentSummarizer> AgentEngine<T,
             reason,
         });
 
-        if let Some(request) = g.pending_call_model.as_mut() {
+        if let Some(request) = g.pending.call_model.as_mut() {
             request.retry_after_ms = Some(delay_ms);
             request.model_retry_attempt = Some(attempt);
         }
@@ -838,63 +808,26 @@ impl<T: AgentTransport, E: AgentToolExecutor, S: AgentSummarizer> AgentEngine<T,
             return;
         }
 
-        let calls = g.pending_execute.take().expect("tools");
-        let skip_count = g.pending_execute_skip_guardrail_count;
-        let finalize_after_tool_stop = g.pending_finalize_after_tool_stop;
-        let pending_parallel = g.pending_tool_turn_parallel;
-        let pending_rejects = g.pending_reject_count_this_turn;
+        let calls = g.pending.execute.take().expect("tools");
+        let skip_count = g.pending.execute_skip_guardrail_count;
+        let finalize_after_tool_stop = g.pending.finalize_after_tool_stop;
+        let pending_parallel = g.pending.tool_turn_parallel;
+        let pending_rejects = g.pending.reject_count_this_turn;
         g.phase = EnginePhase::Idle;
-        g.pending_finalize_after_tool_stop = false;
+        g.pending.finalize_after_tool_stop = false;
 
-        let turn_order = std::mem::take(&mut g.pending_tool_turn_request_order);
-        let mut reject_by_call_id = std::mem::take(&mut g.pending_reject_tool_by_call_id);
+        let turn_order = std::mem::take(&mut g.pending.tool_turn_request_order);
+        let mut reject_by_call_id = std::mem::take(&mut g.pending.reject_tool_by_call_id);
         // Merge any host-reported activations into the active set in first-seen order, deduped.
+        // Both sides are ToolName now: no re-folding (m3).
+        // ENC-304 D5: activation goes through the tool universe.
         for res in &results {
-            merge_active_tool_names(&mut g.active_tool_names, res.activated_tool_names.iter().cloned());
+            g.universe
+                .activate(res.activated_tool_names.iter().cloned());
         }
 
-        // Pair results to calls by call_id; fall back to submission order for
-        // results the host returned with unknown ids. Calls left without any
-        // result get a synthesized error so provider replay still sees one tool
-        // message per tool_call_id (OpenAI-compatible APIs 400 otherwise).
-        let mut remaining: Vec<Option<ToolResultRecord>> = results.into_iter().map(Some).collect();
-        let mut executed_by_call_id: HashMap<String, (ToolCallRecord, ToolResultRecord)> =
-            HashMap::with_capacity(calls.len());
-        for call in &calls {
-            if let Some(slot) = remaining.iter_mut().find(|slot| {
-                slot.as_ref()
-                    .is_some_and(|res| res.call_id == call.call_id)
-            }) {
-                let res = slot.take().expect("matched result");
-                executed_by_call_id.insert(call.call_id.clone(), (call.clone(), res));
-            }
-        }
-        let mut unmatched = remaining.into_iter().flatten();
-        for call in &calls {
-            if executed_by_call_id.contains_key(&call.call_id) {
-                continue;
-            }
-            let res = unmatched.next().map(|mut res| {
-                res.call_id = call.call_id.clone();
-                res
-            });
-            let res = res.unwrap_or_else(|| ToolResultRecord {
-                call_id: call.call_id.clone(),
-                result_json: json!({
-                    "error": "tool_result_missing",
-                    "message": format!(
-                        "Host returned no result for tool '{}' (call_id {}).",
-                        call.name, call.call_id
-                    ),
-                })
-                .to_string(),
-                truncated: false,
-                soft_failure: true,
-                activated_tool_names: Vec::new(),
-                result_metadata: None,
-            });
-            executed_by_call_id.insert(call.call_id.clone(), (call.clone(), res));
-        }
+        // FRG-47 stage 1 (pure): pair host results to calls.
+        let mut executed_by_call_id = tool_results::pair_results_to_calls(&calls, results);
 
         let mut processed_results: Vec<ToolResultRecord> =
             Vec::with_capacity(executed_by_call_id.len());
@@ -920,182 +853,28 @@ impl<T: AgentTransport, E: AgentToolExecutor, S: AgentSummarizer> AgentEngine<T,
                 last_batch_tool_message_index = Some(g.session.messages.len() - 1);
                 continue;
             }
-            let Some((call, mut res)) = executed_by_call_id.remove(&call_id) else {
+            let Some((call, res)) = executed_by_call_id.remove(&call_id) else {
                 continue;
             };
-            let spill_tokens_before =
-                g.estimate_pressure(CompactionTrigger::PostToolResult).total_tokens;
-            let policy = result_policy_for(&g.config.tool_semantics, &call.name);
-            let spill_stored_copy_only = policy
-                .map(|policy| policy.spill_stored_copy_only)
-                .unwrap_or(false);
-            let skip_result_truncation = policy
-                .map(|policy| policy.skip_result_truncation)
-                .unwrap_or(false);
-            let spilled = if spill_stored_copy_only {
-                let mut stored_copy = res.clone();
-                let threshold =
-                    effective_tool_spill_threshold_bytes(&g.config, g.io.context_window_tokens);
-                let turn_index = g.turn_index;
-                spill_tool_result_if_needed(
-                    &mut g.context_store,
-                    &mut stored_copy,
-                    &call,
-                    threshold,
-                    turn_index,
-                )
-            } else {
-                let threshold =
-                    effective_tool_spill_threshold_bytes(&g.config, g.io.context_window_tokens);
-                let turn_index = g.turn_index;
-                spill_tool_result_if_needed(
-                    &mut g.context_store,
-                    &mut res,
-                    &call,
-                    threshold,
-                    turn_index,
-                )
-            };
-
-            if !skip_result_truncation {
-                let pressure = g.estimate_pressure(CompactionTrigger::PostToolResult);
-                let budget = effective_tool_result_budget_for_window(
-                    &pressure,
-                    &g.capabilities,
-                    &g.config,
-                    g.io.context_window_tokens,
-                );
-                let (payload, truncated) = truncate_tool_result_json(&res.result_json, budget);
-                res.result_json = payload;
-                res.truncated = res.truncated || truncated;
-            }
-
-            if g.config.tool_semantics.artifact.is_some() {
-                let semantics = g.config.tool_semantics.clone();
-                record_artifact_progress_with_semantics(
-                    &mut g.pending_artifact_ids,
-                    &semantics,
-                    &call.name,
-                    &call.arguments_json,
-                    &res.result_json,
-                );
-            }
-
-            g.session.messages.push(AgentMessage {
-                id: format!("tool-{}", res.call_id),
-                role: AgentRole::Tool,
-                content: res.result_json.clone(),
-                metadata: json!({"call_id": res.call_id, "tool_name": call.name, "truncated": res.truncated}),
-            });
-            last_batch_tool_message_index = Some(g.session.messages.len() - 1);
-            if g.config.enable_state_ledger {
-                g.state_ledger.observe_tool_result(&res);
-            }
-            if let Some(reference) = spilled.as_ref() {
-                activate_tools_for_spill_reference(
-                    &mut g.active_tool_names,
-                    &mut res,
-                    reference,
-                );
-            }
-            if spilled.is_some() && !spill_stored_copy_only {
-                let spill_tokens_after =
-                    g.estimate_pressure(CompactionTrigger::PostToolResult).total_tokens;
-                g.emit(AgentEvent::CompactionApplied(CompactionEvent {
-                    tier: CompactionTier::ToolSpill,
-                    tokens_before: spill_tokens_before,
-                    tokens_after: spill_tokens_after,
-                    trigger: CompactionTrigger::PostToolResult,
-                }));
-            }
-            processed_results.push(res);
+            processed_results.push(Self::process_and_apply_tool_result(
+                &mut g,
+                &mut last_batch_tool_message_index,
+                &call,
+                res,
+            ));
         }
 
         for (_, reject_msg) in reject_by_call_id {
             g.session.messages.push(reject_msg);
             last_batch_tool_message_index = Some(g.session.messages.len() - 1);
         }
-        for (_, (call, mut res)) in executed_by_call_id {
-            let spill_tokens_before =
-                g.estimate_pressure(CompactionTrigger::PostToolResult).total_tokens;
-            let threshold =
-                effective_tool_spill_threshold_bytes(&g.config, g.io.context_window_tokens);
-            let turn_index = g.turn_index;
-            let policy = result_policy_for(&g.config.tool_semantics, &call.name);
-            let spill_stored_copy_only = policy
-                .map(|policy| policy.spill_stored_copy_only)
-                .unwrap_or(false);
-            let skip_result_truncation = policy
-                .map(|policy| policy.skip_result_truncation)
-                .unwrap_or(false);
-            let spilled = if spill_stored_copy_only {
-                let mut stored_copy = res.clone();
-                spill_tool_result_if_needed(
-                    &mut g.context_store,
-                    &mut stored_copy,
-                    &call,
-                    threshold,
-                    turn_index,
-                )
-            } else {
-                spill_tool_result_if_needed(
-                    &mut g.context_store,
-                    &mut res,
-                    &call,
-                    threshold,
-                    turn_index,
-                )
-            };
-            if !skip_result_truncation {
-                let pressure = g.estimate_pressure(CompactionTrigger::PostToolResult);
-                let budget = effective_tool_result_budget_for_window(
-                    &pressure,
-                    &g.capabilities,
-                    &g.config,
-                    g.io.context_window_tokens,
-                );
-                let (payload, truncated) = truncate_tool_result_json(&res.result_json, budget);
-                res.result_json = payload;
-                res.truncated = res.truncated || truncated;
-            }
-            if g.config.tool_semantics.artifact.is_some() {
-                let semantics = g.config.tool_semantics.clone();
-                record_artifact_progress_with_semantics(
-                    &mut g.pending_artifact_ids,
-                    &semantics,
-                    &call.name,
-                    &call.arguments_json,
-                    &res.result_json,
-                );
-            }
-            g.session.messages.push(AgentMessage {
-                id: format!("tool-{}", res.call_id),
-                role: AgentRole::Tool,
-                content: res.result_json.clone(),
-                metadata: json!({"call_id": res.call_id, "tool_name": call.name, "truncated": res.truncated}),
-            });
-            last_batch_tool_message_index = Some(g.session.messages.len() - 1);
-            if g.config.enable_state_ledger {
-                g.state_ledger.observe_tool_result(&res);
-            }
-            if let Some(reference) = spilled.as_ref() {
-                activate_tools_for_spill_reference(
-                    &mut g.active_tool_names,
-                    &mut res,
-                    reference,
-                );
-            }
-            if spilled.is_some() && !spill_stored_copy_only {
-                let spill_tokens_after =
-                    g.estimate_pressure(CompactionTrigger::PostToolResult).total_tokens;
-                g.emit(AgentEvent::CompactionApplied(CompactionEvent {
-                    tier: CompactionTier::ToolSpill,
-                    tokens_before: spill_tokens_before,
-                    tokens_after: spill_tokens_after,
-                    trigger: CompactionTrigger::PostToolResult,
-                }));
-            }
-            processed_results.push(res);
+        for (_, (call, res)) in executed_by_call_id {
+            processed_results.push(Self::process_and_apply_tool_result(
+                &mut g,
+                &mut last_batch_tool_message_index,
+                &call,
+                res,
+            ));
         }
 
         if g.config.enable_loop_hooks && g.capabilities.lifecycle_hooks_supported {
@@ -1109,11 +888,9 @@ impl<T: AgentTransport, E: AgentToolExecutor, S: AgentSummarizer> AgentEngine<T,
             g.guardrails
                 .count_tool_executed((pending_rejects + repaired_n) as u32);
 
-            let non_soft_outcome = processed_results
-                .iter()
-                .any(|res| !res.soft_failure && !is_soft_failure_result_json(&res.result_json));
+            let non_soft_outcome = tool_results::batch_has_non_soft_outcome(&processed_results);
 
-            let cfg = g.config.clone();
+            let cfg = g.effective_tool_config();
             g.guardrails.on_tool_turn_finished(
                 &cfg,
                 pending_parallel,
@@ -1122,14 +899,24 @@ impl<T: AgentTransport, E: AgentToolExecutor, S: AgentSummarizer> AgentEngine<T,
                 non_soft_outcome,
                 "agent_engine",
             );
-            g.pending_tool_turn_parallel = 0;
-            g.pending_reject_count_this_turn = 0;
+            g.pending.tool_turn_parallel = 0;
+            g.pending.reject_count_this_turn = 0;
         }
 
-        inject_tool_budget_after_batch(&mut g, last_batch_tool_message_index);
+        let budget_meta = g.guardrails.tool_budget_snapshot(
+            &g.effective_tool_config(),
+            &g.last_model_response_greedy_tool_names,
+        );
+        let turn_index = g.turn_index;
+        inject_tool_budget_into_session(
+            &mut g.session,
+            turn_index,
+            &budget_meta,
+            last_batch_tool_message_index,
+        );
 
-        if g.pending_auto_finalize_finish {
-            g.pending_auto_finalize_finish = false;
+        if g.pending.auto_finalize_finish {
+            g.pending.auto_finalize_finish = false;
             g.terminal_action = Some(AgentAction::Finished);
             let ti = g.turn_index;
             let tc = g.guardrails.tool_calls_executed;
@@ -1143,19 +930,19 @@ impl<T: AgentTransport, E: AgentToolExecutor, S: AgentSummarizer> AgentEngine<T,
 
         if finalize_after_tool_stop {
             let synth = synthetic_finalize_calls_with_semantics(
-                &g.pending_artifact_ids,
-                &g.config.tool_semantics,
+                &g.pending.artifact_ids,
+                g.universe.semantics(),
             );
             if !synth.is_empty() {
-                g.pending_execute = Some(synth);
-                g.pending_execute_skip_guardrail_count = true;
-                g.pending_auto_finalize_finish = true;
+                g.pending.execute = Some(synth);
+                g.pending.execute_skip_guardrail_count = true;
+                g.pending.auto_finalize_finish = true;
                 g.phase = EnginePhase::AwaitingTools;
             }
         }
 
         let auto_finalize_queued =
-            g.pending_execute_skip_guardrail_count && g.pending_execute.is_some();
+            g.pending.execute_skip_guardrail_count && g.pending.execute.is_some();
         if !auto_finalize_queued {
             match g.run_compaction_pass(CompactionTrigger::PostToolResult) {
                 Ok(Some(_)) => return,
@@ -1176,6 +963,197 @@ impl<T: AgentTransport, E: AgentToolExecutor, S: AgentSummarizer> AgentEngine<T,
         });
     }
 
+    /// Dispatch glue for slice 5: bundle construction must go through `&mut
+    /// InnerSession` (not the `MutexGuard`), because simultaneous field
+    /// splits through the guard's autoderef do not borrow-check.
+    fn intake_parse_failed(
+        g: &mut InnerSession,
+        visible_assistant_text: String,
+        error_json_for_model: String,
+    ) {
+        // M3: the stage's guardrail/budget calls read tool data through
+        // the config, so it is fed the universe-derived effective config.
+        let effective_config = g.effective_tool_config();
+        model_intake::apply_ingest_parse_failed(
+            model_intake::IngestArmInputs {
+                session: &mut g.session,
+                guardrails: &mut g.guardrails,
+                config: &effective_config,
+                state_ledger: &mut g.state_ledger,
+                events: &mut g.events,
+                turn_index: g.turn_index,
+                last_model_response_greedy_tool_names: &g.last_model_response_greedy_tool_names,
+            },
+            visible_assistant_text,
+            error_json_for_model,
+        );
+    }
+
+    /// Dispatch glue for slice 5 (see `intake_parse_failed`).
+    fn intake_tools_blocked(
+        g: &mut InnerSession,
+        visible_assistant_text: String,
+        user_fallback_text: String,
+        nudge_json_for_model: String,
+    ) -> model_intake::ToolsBlockedEffect {
+        // M3: fed the universe-derived effective config (see
+        // `intake_parse_failed`).
+        let effective_config = g.effective_tool_config();
+        model_intake::apply_ingest_tools_blocked(
+            model_intake::IngestArmInputs {
+                session: &mut g.session,
+                guardrails: &mut g.guardrails,
+                config: &effective_config,
+                state_ledger: &mut g.state_ledger,
+                events: &mut g.events,
+                turn_index: g.turn_index,
+                last_model_response_greedy_tool_names: &g.last_model_response_greedy_tool_names,
+            },
+            visible_assistant_text,
+            user_fallback_text,
+            nudge_json_for_model,
+            &mut g.tools_blocked_nudges_this_turn,
+            g.model_requests_this_turn,
+            g.config.max_model_requests_per_turn,
+        )
+    }
+
+    /// Dispatch glue for the assistant-append stage.
+    fn push_assistant_message(
+        g: &mut InnerSession,
+        merged_tool_calls: &[RawToolCall],
+        assistant_content: String,
+        ingest_metadata: serde_json::Value,
+        provider_reasoning_content: Option<&str>,
+    ) {
+        model_intake::append_assistant_message(
+            model_intake::AppendAssistantInputs {
+                session: &mut g.session,
+                state_ledger: &mut g.state_ledger,
+                enable_state_ledger: g.config.enable_state_ledger,
+                events: &mut g.events,
+                enable_loop_hooks: g.config.enable_loop_hooks,
+                lifecycle_hooks_supported: g.capabilities.lifecycle_hooks_supported,
+                greedy_tool_names: &mut g.last_model_response_greedy_tool_names,
+            },
+            merged_tool_calls,
+            assistant_content,
+            ingest_metadata,
+            provider_reasoning_content,
+        );
+    }
+
+    /// Dispatch glue for slice 5 (see `intake_parse_failed`).
+    ///
+    /// ENC-304: `semantics`/`catalog` are the dispatch's clones from the
+    /// universe (passing them in keeps them borrow-disjoint from the
+    /// `&mut` universe the repair loop activates through).
+    fn intake_repair(
+        g: &mut InnerSession,
+        merged_tool_calls: &[RawToolCall],
+        catalog: &ToolCatalog,
+        semantics: &crate::tool_semantics::ToolSemanticsConfig,
+    ) -> model_intake::RepairTurnOutcome {
+        model_intake::repair_tool_turn(
+            merged_tool_calls,
+            model_intake::RepairTurnInputs {
+                semantics,
+                catalog,
+                universe: &mut g.universe,
+                turn_index: g.turn_index,
+                default_tool_timeout_ms: g.config.default_tool_timeout_ms,
+                tool_retry_limit: g.config.tool_retry_limit,
+                require_read_before_edit: g.config.require_read_before_edit,
+            },
+        )
+    }
+
+    /// Dispatch glue for slice 5 (see `intake_parse_failed`).
+    fn intake_flush_rejects(g: &mut InnerSession, parallel: usize, rejects: usize) {
+        // M3: fed the universe-derived effective config (see
+        // `intake_parse_failed`).
+        let effective_config = g.effective_tool_config();
+        model_intake::flush_reject_only_turn(model_intake::RejectFlushInputs {
+            session: &mut g.session,
+            guardrails: &mut g.guardrails,
+            config: &effective_config,
+            pending_tool_turn_request_order: &mut g.pending.tool_turn_request_order,
+            pending_reject_tool_by_call_id: &mut g.pending.reject_tool_by_call_id,
+            turn_index: g.turn_index,
+            parallel,
+            rejects,
+            last_model_response_greedy_tool_names: &g.last_model_response_greedy_tool_names,
+        });
+    }
+
+    /// Dispatch glue for slice 4: owns every pressure read and the apply
+    /// ordering; the session-free `process_one_result` stage runs in between.
+    fn process_and_apply_tool_result(
+        g: &mut InnerSession,
+        last_batch_tool_message_index: &mut Option<usize>,
+        call: &ToolCallRecord,
+        res: ToolResultRecord,
+    ) -> ToolResultRecord {
+        let spill_tokens_before = g
+            .estimate_pressure(CompactionTrigger::PostToolResult)
+            .total_tokens;
+        // J1: policy lookup over the call-record name goes through the
+        // model-output constructor (punctuated input resolves instead of
+        // silently missing policy); a blank name matches no policy.
+        let call_tool = ToolName::from_model_output(&call.name).ok();
+        let policy = call_tool
+            .as_ref()
+            .and_then(|name| g.universe.result_policy(name));
+        let skip_result_truncation = policy
+            .map(|policy| policy.skip_result_truncation)
+            .unwrap_or(false);
+        let truncation_budget = if skip_result_truncation {
+            None
+        } else {
+            let pressure = g.estimate_pressure(CompactionTrigger::PostToolResult);
+            Some(effective_tool_result_budget_for_window(
+                &pressure,
+                &g.capabilities,
+                &g.config,
+                g.io.context_window_tokens,
+            ))
+        };
+        let processed = tool_results::process_one_result(
+            call,
+            res,
+            tool_results::ProcessOneResultInputs {
+                semantics: g.universe.semantics(),
+                spill_threshold_bytes: effective_tool_spill_threshold_bytes(
+                    &g.config,
+                    g.io.context_window_tokens,
+                ),
+                truncation_budget,
+                turn_index: g.turn_index,
+                context_store: &mut g.context_store,
+                pending_artifact_ids: &mut g.pending.artifact_ids,
+            },
+        );
+        let spill_tokens_after = if processed.spilled_inline {
+            g.estimate_pressure(CompactionTrigger::PostToolResult)
+                .total_tokens
+        } else {
+            spill_tokens_before
+        };
+        tool_results::apply_processed_tool_result(
+            tool_results::ApplyProcessedInputs {
+                session: &mut g.session,
+                enable_state_ledger: g.config.enable_state_ledger,
+                state_ledger: &mut g.state_ledger,
+                universe: &mut g.universe,
+                events: &mut g.events,
+                last_batch_tool_message_index,
+                spill_tokens_before,
+                spill_tokens_after,
+            },
+            processed,
+        )
+    }
+
     pub fn submit_summary(&self, handle: &SessionHandle, summary: SummaryResult) {
         let mut g = handle.lock_inner();
         if g.terminal_action.is_some() || g.cancelled {
@@ -1190,21 +1168,12 @@ impl<T: AgentTransport, E: AgentToolExecutor, S: AgentSummarizer> AgentEngine<T,
             return;
         }
 
-        let req = g.pending_summary_req.take().expect("summary req");
-        let ctx = g.pending_summary_ctx.take().expect("summary ctx");
+        let req = g.pending.summary_req.take().expect("summary req");
+        let ctx = g.pending.summary_ctx.take().expect("summary ctx");
         g.phase = EnginePhase::Idle;
 
         if summary.summary_text.trim().is_empty() {
-            g.suppress_summary_tier = true;
-            let trigger = ctx.trigger;
-            match g.run_compaction_pass(trigger) {
-                Ok(Some(_)) => {}
-                Ok(None) => {}
-                Err(e) => {
-                    g.set_terminal(AgentAction::Failed(e));
-                }
-            }
-            g.suppress_summary_tier = false;
+            g.retry_without_summary(ctx.trigger);
             return;
         }
 
@@ -1212,16 +1181,7 @@ impl<T: AgentTransport, E: AgentToolExecutor, S: AgentSummarizer> AgentEngine<T,
         let message_count_before = g.session.messages.len() as u32;
         if let Err(reason) = apply_summary_result(&mut g.session, &req, &summary, &cfg, &ctx) {
             if reason == "empty summary_text" {
-                g.suppress_summary_tier = true;
-                let trigger = ctx.trigger;
-                match g.run_compaction_pass(trigger) {
-                    Ok(Some(_)) => {}
-                    Ok(None) => {}
-                    Err(e) => {
-                        g.set_terminal(AgentAction::Failed(e));
-                    }
-                }
-                g.suppress_summary_tier = false;
+                g.retry_without_summary(ctx.trigger);
                 return;
             }
             g.set_terminal(AgentAction::Failed(AgentError::CompactionFailed {
@@ -1258,17 +1218,9 @@ impl<T: AgentTransport, E: AgentToolExecutor, S: AgentSummarizer> AgentEngine<T,
             message_count_before,
         );
 
-        if g.pending_execute.is_some() {
+        if g.pending.execute.is_some() {
             g.phase = EnginePhase::AwaitingTools;
         }
-    }
-
-    pub fn cancel(&self, handle: &SessionHandle) {
-        let mut g = handle.lock_inner();
-        g.cancelled = true;
-        g.set_terminal(AgentAction::Failed(AgentError::Internal(
-            "cancelled".into(),
-        )));
     }
 
     pub fn drain_events(&self, handle: &SessionHandle) -> Vec<AgentEvent> {
@@ -1300,34 +1252,18 @@ impl<T: AgentTransport, E: AgentToolExecutor, S: AgentSummarizer> AgentEngine<T,
         let ctx = g.make_ctx(trigger);
         let before = g.estimate_pressure(CompactionTrigger::Manual).total_tokens;
 
-        let outcome = crate::compact::SummaryCompactionTier::default().apply(
-            g.session.clone(),
-            &g.config,
-            &ctx,
-        );
+        // M3: compaction tier invocation — fed the universe-derived
+        // effective config like the pipeline run in `run_compaction_pass`.
+        let effective_config = g.effective_tool_config();
+        let outcome =
+            crate::compact::SummaryCompactionTier.apply(g.session.clone(), &effective_config, &ctx);
         match outcome {
-            CompactionOutcome::NeedsHostCall(mut req, sess) => {
-                g.session = sess;
-                req.focus_instruction = request.focus_instruction;
-                if g.config.enable_context_store {
-                    let turn_index = g.turn_index;
-                    if let Some(reference) = snapshot_history_range(
-                        &mut g.context_store,
-                        &req.messages_to_summarize,
-                        trigger,
-                        turn_index,
-                    ) {
-                        req.history_ref = Some(reference.id.clone());
-                        if g.config.enable_state_ledger {
-                            g.state_ledger.add_history_ref(&reference.id);
-                        }
-                    }
-                }
-                if g.config.enable_state_ledger {
-                    req.state_ledger_snapshot = Some(g.state_ledger.clone());
-                }
-                g.pending_summary_req = Some(req.clone());
-                g.pending_summary_ctx = Some(ctx);
+            CompactionOutcome::NeedsHostCall(req, sess) => {
+                let req = compaction::apply_manual_focus_instruction(req, &request);
+                // Shared staging: session replace + history/ledger refs.
+                let req = g.attach_summary_staging(sess, req);
+                g.pending.summary_req = Some(req.clone());
+                g.pending.summary_ctx = Some(ctx);
                 g.phase = EnginePhase::AwaitingSummary;
                 AgentAction::RequestSummary(req)
             }
@@ -1355,58 +1291,81 @@ impl<T: AgentTransport, E: AgentToolExecutor, S: AgentSummarizer> AgentEngine<T,
             CompactionOutcome::Failed(err) => AgentAction::Failed(err),
         }
     }
-
-    pub fn read_context_reference(
-        &self,
-        handle: &SessionHandle,
-        reference_id: String,
-    ) -> Result<String, AgentError> {
-        let g = handle.lock_inner();
-        g.context_store
-            .get(&reference_id)
-            .map(|entry| entry.content.clone())
-            .ok_or(AgentError::ContextReferenceNotFound { reference_id })
-    }
-
-    pub fn search_context_references(
-        &self,
-        handle: &SessionHandle,
-        query: String,
-        limit: usize,
-    ) -> Vec<crate::context_store::ContextReference> {
-        let g = handle.lock_inner();
-        g.context_store.search(&query, limit)
-    }
-
-    pub fn insert_terminal_output(
-        &self,
-        handle: &SessionHandle,
-        id: String,
-        title: String,
-        content: String,
-    ) -> ContextReference {
-        let mut g = handle.lock_inner();
-        let turn_index = g.turn_index;
-        insert_terminal_output(&mut g.context_store, id, title, content, turn_index)
-    }
 }
 
-fn normalize_tool_name_hint(raw: &str) -> String {
-    let mut s = raw.trim().to_string();
-    loop {
-        if let Some(r) = s.strip_prefix("functions.") {
-            s = r.to_string();
-        } else if let Some(r) = s.strip_prefix("tools.") {
-            s = r.to_string();
-        } else {
-            break;
-        }
+/// ENC-293: append context is detected from typed `raw_tool_calls` metadata
+/// only. Content-substring matching was a compatibility crutch: it misfires
+/// on prose mentions and misses structured calls, so the content arms were
+/// deleted. Hosts must populate `raw_tool_calls` (the engine does so via
+/// `patch_last_assistant_raw_tool_calls` after every model intake).
+pub(super) fn session_has_append_context(
+    messages: &[AgentMessage],
+    artifact_squash: Option<&ArtifactSquashSemantics>,
+) -> bool {
+    let Some(squash) = artifact_squash else {
+        return false;
+    };
+    if squash.append_tool_name.is_empty() {
+        return false;
     }
-    s.to_lowercase().replace(['-', ' '], "_")
+    messages.iter().any(|message| {
+        crate::compact::artifact_squash::metadata_has_tool(
+            message,
+            squash.append_tool_name.as_str(),
+        )
+    })
+}
+
+/// The one derivation of an effective config (ENC-304): a clone of the
+/// stored config with its tool fields replaced by the universe's live
+/// semantics + catalog. The stored config's tool fields were consumed at
+/// session construction, so every consumer that reads tool data through
+/// a config goes through here — `InnerSession::effective_tool_config`
+/// for session methods, and the finish path (which holds disjoint
+/// fields, not an `InnerSession`) calls this directly.
+pub(super) fn effective_tool_config_from(
+    stored: &AgentConfig,
+    universe: &ToolUniverse,
+) -> AgentConfig {
+    let mut config = stored.clone();
+    config.tool_semantics = universe.semantics().clone();
+    config.tool_catalog = universe.catalog().clone();
+    config
 }
 
 impl InnerSession {
-    fn set_terminal(&mut self, a: AgentAction) {
+    /// The effective config for `&AgentConfig` tool-data consumers
+    /// (ENC-304 fix pass, M3): a clone of the stored config with its tool
+    /// fields replaced by the universe's live semantics + catalog. The
+    /// stored config's tool fields were consumed at `create_session` and
+    /// hold only boundary-input remnants (agnostic semantics, default
+    /// catalog), so any live-session consumer that reads tool data
+    /// through a config — guardrails (greedy extensions), the compaction
+    /// tiers (micro result policies, artifact squash) — must be fed this
+    /// instead of `&self.config`.
+    pub(super) fn effective_tool_config(&self) -> AgentConfig {
+        effective_tool_config_from(&self.config, &self.universe)
+    }
+
+    /// FRG-47: shared empty-summary fallback — re-runs compaction without the
+    /// summary tier so the next tier can make progress. Owns no phase
+    /// transition itself; `run_compaction_pass` does.
+    fn retry_without_summary(&mut self, trigger: CompactionTrigger) {
+        // ENC-308: the suppression set/reset pairing is owned by
+        // CompactionState; this site just brackets the re-run.
+        let previous = self.compaction.begin_summary_tier_suppression();
+        let result = self.run_compaction_pass(trigger);
+        self.compaction.end_summary_tier_suppression(previous);
+        match result {
+            Ok(Some(_)) => {}
+            Ok(None) => {}
+            Err(e) => {
+                self.set_terminal(AgentAction::Failed(e));
+            }
+        }
+    }
+
+    pub(super) fn set_terminal(&mut self, a: AgentAction) {
         self.terminal_action = Some(a);
         self.phase = EnginePhase::Idle;
     }
@@ -1444,12 +1403,12 @@ impl InnerSession {
         CompactionContext {
             provider: self.io.provider.clone(),
             context_window_tokens: self.io.context_window_tokens,
-            tools_schema_json: self.io.tools_schema_json.clone(),
+            tools_schema_json: self.universe.active_json().to_string(),
             system_prompt: self.io.system_prompt.clone(),
             context_sidecars_estimate: String::new(),
             capabilities: self.capabilities.clone(),
             trigger,
-            suppress_summary_tier: self.suppress_summary_tier,
+            suppress_summary_tier: self.compaction.suppress_summary_tier(),
         }
     }
 
@@ -1459,7 +1418,13 @@ impl InnerSession {
     }
 
     fn persist_artifact_state_if_present(&mut self) {
-        let Some(squash) = self.config.tool_semantics.compaction.artifact_squash.as_ref() else {
+        let Some(squash) = self
+            .universe
+            .semantics()
+            .compaction
+            .artifact_squash
+            .as_ref()
+        else {
             return;
         };
         let Some(anchor) = extract_artifact_anchor(&self.session.messages, squash) else {
@@ -1474,25 +1439,14 @@ impl InnerSession {
     }
 
     fn remember_history_snapshot_ids(&mut self, message_ids: Vec<String>) {
-        if !self.session.session_context.is_object() {
-            self.session.session_context = serde_json::json!({});
-        }
-        self.session.session_context["history_snapshot_ids"] = serde_json::Value::Array(
-            message_ids
-                .into_iter()
-                .map(serde_json::Value::String)
-                .collect(),
-        );
+        self.session.session_context.history_snapshot_ids = message_ids;
     }
 
     fn run_compaction_pass(
         &mut self,
         trigger: CompactionTrigger,
     ) -> Result<Option<AgentAction>, AgentError> {
-        let mut sync_applied = false;
-        let mut last_history_ref: Option<String> = None;
-        let message_count_before = self.session.messages.len() as u32;
-        let mut destructive_tiers: Vec<CompactionTier> = Vec::new();
+        let mut pass = compaction::CompactionPassState::new(self.session.messages.len() as u32);
         loop {
             let ctx = self.make_ctx(trigger);
             let policy = resolve_context_policy(
@@ -1501,139 +1455,82 @@ impl InnerSession {
                 &self.io.provider,
                 self.io.context_window_tokens,
             );
-            let plan = build_compaction_plan(
+            let pressure = self.estimate_pressure(trigger);
+            let mut plan = build_compaction_plan(
                 &self.config,
                 &self.capabilities,
                 &policy,
                 trigger,
                 self.io.context_window_tokens,
-                self.suppress_summary_tier,
+                self.compaction.suppress_summary_tier(),
             );
+            // ENC-303 Q2: ConfirmationGated tiers (Fifo, TextTruncate) stay
+            // in a ratio-triggered plan only on hard-ceiling pressure, a
+            // manual trigger, or (Fifo) an already-satisfied snapshot-first
+            // requirement. Pressure is plan-independent, so computing it
+            // first is a pure reorder.
+            apply_confirmation_gate(&mut plan, &pressure);
             let threshold_tokens = plan.threshold_tokens;
-            let ratio_threshold_tokens = effective_threshold_tokens(
-                &self.config,
-                self.io.context_window_tokens,
-                plan.threshold_ratio,
-                None,
-            );
-            let pressure = self.estimate_pressure(trigger);
+            let ratio_threshold_tokens =
+                ratio_threshold_tokens_for_plan(&self.config, self.io.context_window_tokens, &plan);
             self.session.ledger_snapshot = Some(pressure.clone());
 
-            let has_append_context = self.session.messages.iter().any(|message| {
-                message.content.contains("append_blocks")
-                    || message.content.contains("\"totalBlocks\"")
-                    || message
-                        .metadata
-                        .get("raw_tool_calls")
-                        .and_then(|v| v.as_array())
-                        .map(|calls| {
-                            calls.iter().any(|call| {
-                                call.get("name")
-                                    .and_then(|v| v.as_str())
-                                    .map(|name| name == "append_blocks")
-                                    .unwrap_or(false)
-                            })
-                        })
-                        .unwrap_or(false)
-            });
             let session_has_tool_messages = self
                 .session
                 .messages
                 .iter()
                 .any(|m| m.role == AgentRole::Tool);
-            let defer_compaction_failure = has_append_context
-                || self.pending_finalize_after_tool_stop
-                || (self.pending_execute.is_some()
-                    && !self.session.compaction_log.is_empty()
-                    && session_has_tool_messages);
+            let (has_append_context, defer_compaction_failure) = compaction::probe_turn_flags(
+                &self.session.messages,
+                self.universe
+                    .semantics()
+                    .compaction
+                    .artifact_squash
+                    .as_ref(),
+                self.pending.finalize_after_tool_stop,
+                self.pending.execute.is_some(),
+                self.session.compaction_log.is_empty(),
+                session_has_tool_messages,
+            );
 
-            if matches!(trigger, CompactionTrigger::MidTurn)
-                && !self.config.allow_fifo_on_mid_turn
-                && !self.capabilities.summarization_allowed
-                && !self.session.compaction_log.is_empty()
-                && !defer_compaction_failure
-            {
-                return Err(AgentError::CompactionFailed {
-                    tier: "pipeline".into(),
-                    reason: "No compaction tier applied while context remains over threshold"
-                        .into(),
-                });
+            if let Some(err) = mid_turn_stall_error(
+                trigger,
+                MidTurnStallGate {
+                    allow_fifo_on_mid_turn: self.config.allow_fifo_on_mid_turn,
+                    summarization_allowed: self.capabilities.summarization_allowed,
+                    compaction_log_is_empty: self.session.compaction_log.is_empty(),
+                    defer_compaction_failure,
+                    require_nonempty_log: true,
+                },
+            ) {
+                return Err(err);
             }
 
-            let absolute_fires = match trigger {
-                CompactionTrigger::Preflight => self
-                    .config
-                    .preflight_token_threshold
-                    .map(|t| pressure.total_tokens >= t)
-                    .unwrap_or(false),
-                CompactionTrigger::MidTurn => self
-                    .config
-                    .mid_turn_token_threshold
-                    .map(|t| pressure.total_tokens >= t)
-                    .unwrap_or(false),
-                CompactionTrigger::PostToolResult => self
-                    .config
-                    .post_tool_result_token_threshold
-                    .map(|t| pressure.total_tokens >= t)
-                    .unwrap_or(false),
-                CompactionTrigger::Manual => false,
-            };
-            let has_destructive_compaction_candidate = self.capabilities.summarization_allowed
-                || (session_has_tool_messages && self.config.micro_keep_recent == 0)
-                || match trigger {
-                    CompactionTrigger::Preflight => self.config.allow_fifo_on_preflight,
-                    CompactionTrigger::MidTurn => self.config.allow_fifo_on_mid_turn,
-                    CompactionTrigger::PostToolResult => self.config.allow_fifo_on_post_tool_result,
-                    CompactionTrigger::Manual => true,
-                };
-            let absolute_fires = absolute_fires && has_destructive_compaction_candidate;
-            let active_threshold_tokens = if has_destructive_compaction_candidate {
-                threshold_tokens
-            } else {
-                ratio_threshold_tokens
-            };
-            let turn_fires = matches!(trigger, CompactionTrigger::Preflight)
-                && self
-                    .config
-                    .turn_threshold
-                    .map(|t| self.loop_metrics.turn_count >= t)
-                    .unwrap_or(false);
-            let turn_end_fires = trigger == CompactionTrigger::PostToolResult
-                && self.config.compact_on_turn_end
-                && self
-                    .session
-                    .messages
-                    .last()
-                    .map(|m| matches!(m.role, AgentRole::Tool | AgentRole::User))
-                    .unwrap_or(false);
+            // ENC-286 slice 6 / FRG-47: pure entry gate; the dispatch keeps
+            // looping, emitting, and phase wiring.
+            let fire = should_enter_compaction(FireConditionInputs {
+                config: &self.config,
+                capabilities: &self.capabilities,
+                trigger,
+                pressure: &pressure,
+                threshold_tokens,
+                ratio_threshold_tokens,
+                turn_count: self.loop_metrics.turn_count,
+                tool_calls_executed: self.guardrails.tool_calls_executed,
+                session_has_tool_messages,
+                last_message_role: compaction::last_message_role(&self.session.messages),
+            });
+            let entered_for_long_loop_only = fire.entered_for_long_loop_only;
+            let forced_by_non_ratio = fire.forced_by_non_ratio;
 
-            let tool_round_index = self.guardrails.tool_calls_executed;
-            let long_loop_fires = session_has_tool_messages
-                && should_compact_for_long_loop(
-                    &self.config,
-                    &self.capabilities,
-                    tool_round_index,
-                    trigger,
-                );
-            let entered_for_long_loop_only = long_loop_fires
-                && !should_compact_at_token_threshold(&pressure, active_threshold_tokens)
-                && !absolute_fires
-                && !turn_fires
-                && !turn_end_fires;
-
-            if !should_compact_at_token_threshold(&pressure, active_threshold_tokens)
-                && !absolute_fires
-                && !turn_fires
-                && !turn_end_fires
-                && !long_loop_fires
-            {
-                if sync_applied {
+            if !fire.should_enter {
+                if pass.sync_applied() {
                     self.emit_post_compact(
                         trigger,
                         None,
-                        last_history_ref,
-                        &destructive_tiers,
-                        message_count_before,
+                        pass.take_history_ref(),
+                        pass.destructive_tiers(),
+                        pass.message_count_before,
                     );
                 }
                 return Ok(None);
@@ -1644,162 +1541,65 @@ impl InnerSession {
                 ratio: pressure.ratio,
             });
 
-            if matches!(trigger, CompactionTrigger::MidTurn)
-                && !self.config.allow_fifo_on_mid_turn
-                && !self.capabilities.summarization_allowed
-                && !defer_compaction_failure
-            {
-                return Err(AgentError::CompactionFailed {
-                    tier: "pipeline".into(),
-                    reason: "No compaction tier applied while context remains over threshold"
-                        .into(),
-                });
+            if let Some(err) = mid_turn_stall_error(
+                trigger,
+                MidTurnStallGate {
+                    allow_fifo_on_mid_turn: self.config.allow_fifo_on_mid_turn,
+                    summarization_allowed: self.capabilities.summarization_allowed,
+                    compaction_log_is_empty: self.session.compaction_log.is_empty(),
+                    defer_compaction_failure,
+                    require_nonempty_log: false,
+                },
+            ) {
+                return Err(err);
             }
 
             if self.config.enable_context_store {
-                if let Some(event) = spill_tool_messages_in_session(
-                    &mut self.context_store,
-                    &mut self.session,
-                    effective_tool_spill_threshold_bytes(
-                        &self.config,
-                        self.io.context_window_tokens,
-                    ),
-                    self.turn_index,
-                    trigger,
-                ) {
-                    self.session.push_compaction_event(event.clone());
-                    self.emit(AgentEvent::CompactionApplied(event));
-                    sync_applied = true;
-                }
-                let snapshot_ids: Vec<String> = self
-                    .session
-                    .messages
-                    .iter()
-                    .map(|message| message.id.clone())
-                    .collect();
-                if let Some(reference) = snapshot_history_range(
-                    &mut self.context_store,
-                    &self.session.messages,
-                    trigger,
-                    self.turn_index,
-                ) {
-                    last_history_ref = Some(reference.id.clone());
-                    self.remember_history_snapshot_ids(snapshot_ids);
-                    if self.config.enable_state_ledger {
-                        self.state_ledger.add_history_ref(&reference.id);
-                    }
-                    let event = CompactionEvent {
-                        tier: CompactionTier::HistorySnapshot,
-                        tokens_before: pressure.total_tokens,
-                        tokens_after: pressure.total_tokens,
-                        trigger,
-                    };
-                    self.session.push_compaction_event(event.clone());
-                    self.emit(AgentEvent::CompactionApplied(event));
-                }
+                // ENC-306 D2: the sync spill/snapshot block is a fused
+                // InnerSession method in the compaction module; it runs
+                // against self and applies its effects in order.
+                self.sync_spill_pass(pressure.total_tokens, &mut pass, trigger);
             }
             if has_append_context {
                 self.persist_artifact_state_if_present();
             }
 
-            // When forced by absolute token threshold, turn count, or turn-end,
-            // override:
-            //  - plan.threshold_ratio = 0.0 so the pipeline's own ratio guard passes
-            //  - ctx.trigger = MidTurn so the summary tier summarizes all messages
-            //    (not just "before last user") for short sessions
-            let forced_by_non_ratio =
-                !should_compact_at_token_threshold(&pressure, active_threshold_tokens)
-                    && (absolute_fires || turn_fires || turn_end_fires);
-            let (effective_plan, effective_ctx) = if forced_by_non_ratio {
-                let mut p = plan.clone();
-                p.threshold_ratio = 0.0;
-                p.threshold_tokens = 0;
-                let mut c = ctx.clone();
-                c.trigger = CompactionTrigger::MidTurn;
-                (p, c)
-            } else {
-                (plan.clone(), ctx.clone())
-            };
+            let (effective_plan, effective_ctx) =
+                compaction::apply_force_override(&plan, &ctx, forced_by_non_ratio);
 
             let pipeline = compaction_pipeline_for_plan(&effective_plan);
-            match pipeline.run_plan(
+            // M3: the tiers read tool data (micro result policies,
+            // artifact squash) through the config — feed the
+            // universe-derived effective config, not the stored config
+            // whose tool fields were consumed at construction.
+            let effective_config = self.effective_tool_config();
+            let outcome = pipeline.run_plan(
                 self.session.clone(),
                 &effective_ctx,
-                &self.config,
+                &effective_config,
                 &effective_plan,
+            );
+            // FRG-47 / ENC-306 D2+D4: the 4-arm outcome match lives exactly
+            // once, inside `decide_pipeline_outcome`, which applies its
+            // effects directly; the dispatch owns the loop and the return.
+            // Post pressure is read only for the NotApplicable arm, exactly
+            // as before.
+            let post_pressure = matches!(outcome, CompactionOutcome::NotApplicable)
+                .then(|| self.estimate_pressure(trigger));
+            match self.decide_pipeline_outcome(
+                outcome,
+                &mut pass,
+                compaction::PipelinePassContext {
+                    loop_ctx: ctx,
+                    forced_by_non_ratio,
+                    entered_for_long_loop_only,
+                    post_pressure,
+                    defer_compaction_failure,
+                },
             ) {
-                CompactionOutcome::NeedsHostCall(mut req, sess) => {
-                    // If we forced MidTurn context for non-ratio compaction,
-                    // restore the original trigger in the SummaryRequest.
-                    if forced_by_non_ratio {
-                        req.trigger = trigger;
-                    }
-                    self.session = sess;
-                    if self.config.enable_context_store {
-                        if let Some(reference) = snapshot_history_range(
-                            &mut self.context_store,
-                            &req.messages_to_summarize,
-                            trigger,
-                            self.turn_index,
-                        ) {
-                            if self.config.enable_state_ledger {
-                                self.state_ledger.add_history_ref(&reference.id);
-                            }
-                            req.history_ref = Some(reference.id);
-                        }
-                    }
-                    if self.config.enable_state_ledger {
-                        req.state_ledger_snapshot = Some(self.state_ledger.clone());
-                    }
-                    self.pending_summary_req = Some(req.clone());
-                    self.pending_summary_ctx = Some(ctx);
-                    self.phase = EnginePhase::AwaitingSummary;
-                    return Ok(Some(AgentAction::RequestSummary(req)));
-                }
-                CompactionOutcome::Applied(sess, ev) => {
-                    if is_destructive_compaction_tier(&ev.tier) {
-                        destructive_tiers.push(ev.tier.clone());
-                        self.destructive_tiers_this_turn += 1;
-                    }
-                    self.compaction_passes_this_turn += 1;
-                    self.session = sess;
-                    self.emit(AgentEvent::CompactionApplied(ev.clone()));
-                    sync_applied = true;
-                    if self.capabilities.kv_fixed {
-                        self.emit(AgentEvent::KvCacheInvalidated {
-                            reason: format!("Compacted: {}", ev.tier),
-                        });
-                    }
-                    // loop until under threshold or NeedsHostCall / stuck
-                }
-                CompactionOutcome::NotApplicable => {
-                    let p2 = self.estimate_pressure(trigger);
-                    if exceeds_hard_prompt_ceiling(&p2)
-                        && !entered_for_long_loop_only
-                        && !sync_applied
-                        && !defer_compaction_failure
-                    {
-                        return Err(AgentError::CompactionFailed {
-                            tier: "pipeline".into(),
-                            reason:
-                                "No compaction tier applied while context remains over threshold"
-                                    .into(),
-                        });
-                    }
-                    if sync_applied {
-                        self.emit_post_compact(
-                            trigger,
-                            None,
-                            last_history_ref,
-                            &destructive_tiers,
-                            message_count_before,
-                        );
-                    }
-                    return Ok(None);
-                }
-                CompactionOutcome::Failed(err) => {
-                    return Err(err);
-                }
+                Ok(compaction::Flow::Loop) => continue,
+                Ok(compaction::Flow::Done(action)) => return Ok(action.map(|a| *a)),
+                Err(e) => return Err(e),
             }
         }
     }
@@ -1812,11 +1612,11 @@ impl InnerSession {
         self.turn_index += 1;
         self.context_store.expire_after_turn(self.turn_index);
         // Reset per-turn telemetry counters for the new user turn.
-        self.compaction_passes_this_turn = 0;
-        self.destructive_tiers_this_turn = 0;
-        let allow = self
-            .guardrails
-            .allow_tool_call(&self.config, &self.last_model_response_greedy_tool_names);
+        self.compaction.begin_turn();
+        let allow = self.guardrails.allow_tool_call(
+            &self.effective_tool_config(),
+            &self.last_model_response_greedy_tool_names,
+        );
 
         self.emit(AgentEvent::TurnStarted {
             turn_index: self.turn_index,
@@ -1858,285 +1658,30 @@ impl InnerSession {
             });
         }
 
-        let req = self.build_model_request(allow, cache_hints);
+        // ENC-286 slice 2: disjoint-field borrow split — each field is passed
+        // explicitly; this never hands the whole guard to the callee.
+        let req = model_request::build_model_request(model_request::ModelRequestInputs {
+            session: &self.session,
+            config: &self.config,
+            capabilities: &self.capabilities,
+            io: &self.io,
+            universe: &self.universe,
+            context_store: &mut self.context_store,
+            state_ledger: &self.state_ledger,
+            sidecar_builder: &mut self.sidecar_builder,
+            turn_index: self.turn_index,
+            compaction_passes_this_turn: self.compaction.passes_this_turn(),
+            destructive_tiers_this_turn: self.compaction.destructive_tiers_this_turn(),
+            suppress_summary_tier: self.compaction.suppress_summary_tier(),
+            allow_tool_call: allow,
+            cache_hints,
+            loop_metrics: &self.loop_metrics,
+        });
 
-        self.pending_call_model = Some(req.clone());
+        self.pending.call_model = Some(req.clone());
         self.model_requests_this_turn += 1;
         self.phase = EnginePhase::AwaitingModel;
         Ok(AgentAction::CallModel(req))
-    }
-
-    fn finish_after_model_stop(&mut self, reason: FinishReason) {
-        match reason {
-            FinishReason::Stop => {}
-            FinishReason::MaxTokens => {
-                self.set_terminal(AgentAction::Failed(AgentError::ModelStopped {
-                    reason: "max_tokens".into(),
-                }));
-                return;
-            }
-            FinishReason::Other(reason) => {
-                self.set_terminal(AgentAction::Failed(AgentError::ModelStopped { reason }));
-                return;
-            }
-            FinishReason::ToolUse => {
-                self.set_terminal(AgentAction::Failed(AgentError::ModelStopped {
-                    reason: "tool_use_without_tool_calls".into(),
-                }));
-                return;
-            }
-        }
-
-        let synth = synthetic_finalize_calls_with_semantics(
-            &self.pending_artifact_ids,
-            &self.config.tool_semantics,
-        );
-        if !synth.is_empty() {
-            self.pending_execute = Some(synth);
-            self.pending_execute_skip_guardrail_count = true;
-            self.pending_auto_finalize_finish = true;
-            self.phase = EnginePhase::AwaitingTools;
-            return;
-        }
-
-        if self.config.enable_loop_hooks && self.capabilities.lifecycle_hooks_supported {
-            self.emit(AgentEvent::HookInvoked {
-                checkpoint: "before_finish".into(),
-            });
-        }
-
-        if self.config.enable_loop_hooks
-            && self.capabilities.lifecycle_hooks_supported
-            && self.config.enable_pending_work_guard
-        {
-            if let Some(action) = self.before_finish_pending_work_action() {
-                self.set_terminal_or_pending(action);
-                return;
-            }
-        }
-
-        self.terminal_action = Some(AgentAction::Finished);
-        let ti = self.turn_index;
-        let tc = self.guardrails.tool_calls_executed;
-        self.emit(AgentEvent::TurnCompleted {
-            turn_index: ti,
-            tool_call_count: tc,
-            terminal: true,
-        });
-    }
-
-    fn before_finish_pending_work_action(&mut self) -> Option<AgentAction> {
-        let pending_items = self
-            .loop_metrics
-            .pending_work_items
-            .iter()
-            .map(|item| item.text.clone())
-            .collect::<Vec<_>>();
-        let force_blocked = self
-            .session
-            .session_context
-            .get("force_finish_blocked")
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false);
-        if pending_items.is_empty() {
-            return force_blocked.then(|| {
-                AgentAction::Failed(AgentError::GuardrailExceeded {
-                    kind: "finish_blocked_without_injected_message".into(),
-                    detail: None,
-                })
-            });
-        }
-        if self.model_requests_this_turn >= self.config.max_model_requests_per_turn {
-            return Some(AgentAction::Failed(AgentError::GuardrailExceeded {
-                kind: "max_model_requests_per_turn".into(),
-                detail: None,
-            }));
-        }
-
-        let injected_message = AgentMessage {
-            id: format!("pending-work-reminder-{}", self.turn_index),
-            role: AgentRole::User,
-            content: format!("Pending work remains: {}", pending_items.join(", ")),
-            metadata: serde_json::Value::Null,
-        };
-        self.session.messages.push(injected_message.clone());
-        if self.config.enable_state_ledger {
-            self.state_ledger.observe_user_message(&injected_message);
-        }
-        let allow = self
-            .guardrails
-            .allow_tool_call(&self.config, &self.last_model_response_greedy_tool_names);
-        let request = self.build_model_request(allow, vec![]);
-        self.pending_call_model = Some(request.clone());
-        self.model_requests_this_turn += 1;
-        self.phase = EnginePhase::AwaitingModel;
-        Some(AgentAction::CallModel(request))
-    }
-
-    fn build_model_request(
-        &mut self,
-        allow_tool_call: bool,
-        cache_hints: Vec<String>,
-    ) -> ModelRequest {
-        let session_messages: Vec<AgentMessage> = self
-            .session
-            .messages
-            .iter()
-            .filter(|m| {
-                m.metadata
-                    .get("superseded")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-                    != true
-            })
-            .cloned()
-            .collect();
-        // State-ledger anchor intentionally NOT injected at position 0 of session_messages.
-        // It would mutate byte 0 of the prefix on every turn (objective/decisions grow),
-        // breaking xAI/OpenAI prompt-cache prefix stability. Ledger content is already
-        // shipped via the tail-volatile sidecar (`stateLedgerJson` → `compactLedger`).
-
-        let rendered_tool_catalog_json = render_runtime_tool_view(
-            &self.io.tools_schema_json,
-            &self.config,
-            &self.capabilities,
-            &self.loop_metrics,
-        )
-        .unwrap_or_else(|_| self.io.tools_schema_json.clone());
-
-        let has_catalog = !self.io.tool_catalog_json.trim().is_empty()
-            && self.io.tool_catalog_json.trim() != "[]";
-        let has_registry = !self.io.tool_schema_registry_json.trim().is_empty()
-            && self.io.tool_schema_registry_json.trim() != "[]";
-
-        let active_schema_json: String = if has_registry && !self.active_tool_names.is_empty() {
-            render_active_schema_json(&self.io.tool_schema_registry_json, &self.active_tool_names)
-        } else {
-            self.io.tools_schema_json.clone()
-        };
-
-        let tool_context_index = build_tool_context_index_with_registry(
-            &active_schema_json,
-            &self.io.tool_catalog_json,
-            &self.io.tool_schema_registry_json,
-            &mut self.context_store,
-            &self.config,
-            &self.capabilities,
-        );
-        let tools_schema_json = if tool_context_index.is_some() && !has_catalog {
-            "[]".to_string()
-        } else {
-            active_schema_json
-        };
-
-        let file_context_index = self
-            .session
-            .session_context
-            .get("included_files")
-            .and_then(|value| serde_json::to_string(value).ok())
-            .and_then(|included_files_json| {
-                condense_file_context(
-                    &included_files_json,
-                    &mut self.context_store,
-                    &self.config,
-                    &self.capabilities,
-                    self.turn_index,
-                )
-            });
-
-        let generation = self.sidecar_builder.next_generation();
-        let sidecar_budget = self.config.long_loop.sidecar_byte_budget_per_call;
-        let ledger_delta = self
-            .config
-            .enable_state_ledger
-            .then(|| {
-                self.sidecar_builder.build_ledger_delta(
-                    &mut self.context_store,
-                    &self.state_ledger,
-                    sidecar_budget,
-                )
-            })
-            .flatten();
-        let tool_index_delta = tool_context_index.as_ref().and_then(|index| {
-            self.sidecar_builder.build_tool_index_payload(
-                &mut self.context_store,
-                index,
-                sidecar_budget,
-            )
-        });
-        let file_index_delta = file_context_index.as_ref().and_then(|index| {
-            self.sidecar_builder.build_file_index_payload(
-                &mut self.context_store,
-                index,
-                sidecar_budget,
-            )
-        });
-        let sidecar_byte_len = ledger_delta.as_ref().map(|s| s.len()).unwrap_or(0)
-            + tool_index_delta.as_ref().map(|s| s.len()).unwrap_or(0)
-            + file_index_delta.as_ref().map(|s| s.len()).unwrap_or(0);
-        self.sidecar_builder
-            .record_rolling_cache_entry(generation, sidecar_byte_len);
-        self.sidecar_builder
-            .enforce_total_budget(&self.config.long_loop);
-
-        ModelRequest {
-            session_messages,
-            system_prompt: self.io.system_prompt.clone(),
-            rendered_tool_catalog_json,
-            tools_schema_json,
-            allow_tool_call,
-            context_references: self
-                .context_store
-                .entries()
-                .filter(|entry| is_browsable_context_kind(&entry.reference.kind))
-                .map(|entry| entry.reference.clone())
-                .collect(),
-            state_ledger: self
-                .config
-                .enable_state_ledger
-                .then(|| self.state_ledger.clone()),
-            tool_context_index,
-            file_context_index,
-            cache_hints,
-            provider_context: ProviderContextSnapshot {
-                transcript_revision: self.session.transcript_revision,
-                sidecar_generation: generation,
-                sidecar_byte_len: sidecar_byte_len.min(u32::MAX as usize) as u32,
-                compaction_passes_this_turn: self.compaction_passes_this_turn,
-                destructive_tiers_this_turn: self.destructive_tiers_this_turn,
-                pressure_ratio_at_call_model_millis: {
-                    let ratio = self
-                        .session
-                        .ledger_snapshot
-                        .as_ref()
-                        .map(|p| p.ratio)
-                        .unwrap_or_else(|| {
-                            self.estimate_pressure(CompactionTrigger::Preflight).ratio
-                        });
-                    (ratio * 1000.0).round().clamp(0.0, u32::MAX as f32) as u32
-                },
-            },
-            state_ledger_delta_json: if generation == 0 { None } else { ledger_delta },
-            tool_context_index_delta_json: if generation == 0 {
-                None
-            } else {
-                tool_index_delta
-            },
-            file_context_index_delta_json: if generation == 0 {
-                None
-            } else {
-                file_index_delta
-            },
-            retry_after_ms: None,
-            model_retry_attempt: None,
-        }
-    }
-
-    fn set_terminal_or_pending(&mut self, action: AgentAction) {
-        match action {
-            AgentAction::CallModel(_) => {}
-            other => self.set_terminal(other),
-        }
     }
 }
 
@@ -2151,60 +1696,156 @@ fn truncate_model_api_failure_reason(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::NoOpSummarizer;
+    use crate::message::MessageMeta;
     use crate::turn_io::RawToolCall;
 
-    struct PanicTransport;
-    impl AgentTransport for PanicTransport {
-        fn complete_model_turn(&self, _: ModelRequest) -> Result<ModelResponse, AgentError> {
-            panic!("transport not used in submit-path tests");
-        }
-    }
-
-    struct RecordingExecutor {
-        pub results: Mutex<Vec<ToolCallRecord>>,
-    }
-
-    impl AgentToolExecutor for RecordingExecutor {
-        fn execute_tools(
-            &self,
-            calls: Vec<ToolCallRecord>,
-        ) -> Result<Vec<ToolResultRecord>, AgentError> {
-            self.results.lock().unwrap().extend(calls.clone());
-            Ok(calls
-                .into_iter()
-                .map(|c| ToolResultRecord {
-                    call_id: c.call_id,
-                    result_json: r#"{"status":"success","stub":true}"#.into(),
-                    truncated: false,
-                    soft_failure: false,
-                    activated_tool_names: Vec::new(),
-                    result_metadata: None,
-                })
-                .collect())
-        }
-    }
-
     fn io_small_window() -> SessionIoParams {
-        SessionIoParams {
-            provider: "anthropic".into(),
-            context_window_tokens: 256,
-            tool_catalog_json: "[]".into(),
-            tool_schema_registry_json: "[]".into(),
-            tools_schema_json: "[]".into(),
-            system_prompt: "sys".into(),
-        }
+        SessionIoParams::new("anthropic".into(), 256, "[]".into(), "sys".into())
+            .expect("valid test io params")
     }
 
     fn io_large_window() -> SessionIoParams {
-        SessionIoParams {
+        SessionIoParams::new("anthropic".into(), 200_000, "[]".into(), "sys".into())
+            .expect("valid test io params")
+    }
+
+    // ENC-308 item 7: the (phase, pending) coherence rule, exercised
+    // directly against the extracted validator — mismatched pairs are
+    // fed in as values, no JSON tampering required.
+
+    fn empty_model_request() -> crate::turn_io::ModelRequest {
+        crate::turn_io::ModelRequest {
+            session_messages: vec![],
+            system_prompt: "test".into(),
+            tool_schemas: Vec::new(),
+            rendered_runtime_tools: Vec::new(),
+            allow_tool_call: true,
+            context_references: vec![],
+            state_ledger: None,
+            tool_context_index: None,
+            file_context_index: None,
+            cache_hints: vec![],
+            provider_context: Default::default(),
+            state_ledger_delta_json: None,
+            tool_context_index_delta_json: None,
+            file_context_index_delta_json: None,
+            retry_after_ms: None,
+            model_retry_attempt: None,
+        }
+    }
+
+    fn empty_summary_request() -> crate::turn_io::SummaryRequest {
+        crate::turn_io::SummaryRequest {
+            messages_to_summarize: vec![],
+            instruction: "Summarize.".into(),
+            last_message_id: "m1".into(),
+            trigger: CompactionTrigger::Preflight,
+            focus_instruction: None,
+            history_ref: None,
+            state_ledger_snapshot: None,
+        }
+    }
+
+    fn empty_compaction_context() -> CompactionContext {
+        CompactionContext {
             provider: "anthropic".into(),
             context_window_tokens: 200_000,
-            tool_catalog_json: "[]".into(),
-            tool_schema_registry_json: "[]".into(),
             tools_schema_json: "[]".into(),
             system_prompt: "sys".into(),
+            context_sidecars_estimate: String::new(),
+            capabilities: SessionCapabilities::default(),
+            trigger: CompactionTrigger::Preflight,
+            suppress_summary_tier: false,
         }
+    }
+
+    fn coherence_rejection(phase: EnginePhase, pending: &PendingToolTurn) -> String {
+        match validate_snapshot_phase_coherence(phase, pending) {
+            Err(ToolSemanticsError::InvalidSnapshot { message }) => message,
+            Err(other) => panic!("expected InvalidSnapshot, got {other:?}"),
+            Ok(()) => panic!("expected InvalidSnapshot rejection, got Ok"),
+        }
+    }
+
+    #[test]
+    fn snapshot_coherence_rejects_awaiting_model_without_call_model() {
+        let pending = PendingToolTurn::default();
+        assert_eq!(
+            coherence_rejection(EnginePhase::AwaitingModel, &pending),
+            "phase AwaitingModel requires pending.call_model to be present"
+        );
+    }
+
+    #[test]
+    fn snapshot_coherence_rejects_awaiting_tools_without_execute() {
+        let pending = PendingToolTurn::default();
+        assert_eq!(
+            coherence_rejection(EnginePhase::AwaitingTools, &pending),
+            "phase AwaitingTools requires pending.execute to be present"
+        );
+    }
+
+    #[test]
+    fn snapshot_coherence_rejects_awaiting_summary_without_request() {
+        let pending = PendingToolTurn::default();
+        assert_eq!(
+            coherence_rejection(EnginePhase::AwaitingSummary, &pending),
+            "phase AwaitingSummary requires pending.summary_req to be present"
+        );
+    }
+
+    #[test]
+    fn snapshot_coherence_rejects_awaiting_summary_without_context() {
+        let pending = PendingToolTurn {
+            summary_req: Some(empty_summary_request()),
+            ..Default::default()
+        };
+        assert_eq!(
+            coherence_rejection(EnginePhase::AwaitingSummary, &pending),
+            "phase AwaitingSummary requires pending.summary_ctx to be present"
+        );
+    }
+
+    #[test]
+    fn snapshot_coherence_accepts_coherent_pairs() {
+        // Idle imposes no constraint, with empty or stray pendings.
+        assert!(
+            validate_snapshot_phase_coherence(EnginePhase::Idle, &PendingToolTurn::default())
+                .is_ok()
+        );
+        assert!(validate_snapshot_phase_coherence(
+            EnginePhase::Idle,
+            &PendingToolTurn {
+                call_model: Some(empty_model_request()),
+                ..Default::default()
+            },
+        )
+        .is_ok());
+        assert!(validate_snapshot_phase_coherence(
+            EnginePhase::AwaitingModel,
+            &PendingToolTurn {
+                call_model: Some(empty_model_request()),
+                ..Default::default()
+            },
+        )
+        .is_ok());
+        assert!(validate_snapshot_phase_coherence(
+            EnginePhase::AwaitingTools,
+            &PendingToolTurn {
+                execute: Some(vec![]),
+                ..Default::default()
+            },
+        )
+        .is_ok());
+        assert!(validate_snapshot_phase_coherence(
+            EnginePhase::AwaitingSummary,
+            &PendingToolTurn {
+                summary_req: Some(empty_summary_request()),
+                summary_ctx: Some(empty_compaction_context()),
+                ..Default::default()
+            },
+        )
+        .is_ok());
     }
 
     #[test]
@@ -2213,45 +1854,43 @@ mod tests {
         use crate::long_loop_policy::LongLoopPolicy;
         use crate::policy::ContextPolicyTier;
 
-        let eng = AgentEngine::new(
-            Arc::new(PanicTransport),
-            Arc::new(RecordingExecutor {
-                results: Mutex::new(Vec::new()),
-            }),
-            Arc::new(NoOpSummarizer),
-        );
-        let hosted = eng.create_session(
-            vec![],
-            AgentConfig {
-                tool_semantics: crate::tool_semantics::test_fixture_enclave_semantics(),
-                ..AgentConfig::default()
-            },
-            SessionCapabilities {
-                context_policy_tier: ContextPolicyTier::HostedMutable,
-                ..Default::default()
-            },
-            serde_json::Value::Null,
-            io_large_window(),
-        );
+        let eng = AgentEngine::new();
+        let hosted = eng
+            .create_session(
+                vec![],
+                AgentConfig {
+                    tool_semantics: crate::tool_semantics::test_fixture_enclave_semantics(),
+                    ..AgentConfig::default()
+                },
+                SessionCapabilities {
+                    context_policy_tier: ContextPolicyTier::HostedMutable,
+                    ..Default::default()
+                },
+                serde_json::Value::Null,
+                io_large_window(),
+            )
+            .expect("valid config creates session");
         assert_eq!(
             hosted.lalr_config().long_loop,
             LongLoopPolicy::hosted_mutable_defaults()
         );
 
-        let fixed_kv = eng.create_session(
-            vec![],
-            AgentConfig {
-                tool_semantics: crate::tool_semantics::test_fixture_enclave_semantics(),
-                ..AgentConfig::default()
-            },
-            SessionCapabilities {
-                context_policy_tier: ContextPolicyTier::FixedKv,
-                kv_fixed: true,
-                ..Default::default()
-            },
-            serde_json::Value::Null,
-            io_large_window(),
-        );
+        let fixed_kv = eng
+            .create_session(
+                vec![],
+                AgentConfig {
+                    tool_semantics: crate::tool_semantics::test_fixture_enclave_semantics(),
+                    ..AgentConfig::default()
+                },
+                SessionCapabilities {
+                    context_policy_tier: ContextPolicyTier::FixedKv,
+                    kv_fixed: true,
+                    ..Default::default()
+                },
+                serde_json::Value::Null,
+                io_large_window(),
+            )
+            .expect("valid config creates session");
         assert_eq!(
             fixed_kv.lalr_config().long_loop,
             LongLoopPolicy::fixed_kv_defaults()
@@ -2260,30 +1899,26 @@ mod tests {
 
     #[test]
     fn submit_model_response_preserves_provider_reasoning_metadata() {
-        let eng = AgentEngine::new(
-            Arc::new(PanicTransport),
-            Arc::new(RecordingExecutor {
-                results: Mutex::new(Vec::new()),
-            }),
-            Arc::new(NoOpSummarizer),
-        );
-        let h = eng.create_session(
-            vec![AgentMessage {
-                id: "u1".into(),
-                role: AgentRole::User,
-                content: "hi".into(),
-                metadata: serde_json::Value::Null,
-            }],
-            AgentConfig::default(),
-            SessionCapabilities {
-                summarization_allowed: false,
-                kv_fixed: false,
-                tool_result_budget_tokens: None,
-                ..Default::default()
-            },
-            serde_json::Value::Null,
-            io_large_window(),
-        );
+        let eng = AgentEngine::new();
+        let h = eng
+            .create_session(
+                vec![AgentMessage {
+                    id: "u1".into(),
+                    role: AgentRole::User,
+                    content: "hi".into(),
+                    metadata: MessageMeta::new(),
+                }],
+                AgentConfig::default(),
+                SessionCapabilities {
+                    summarization_allowed: false,
+                    kv_fixed: false,
+                    tool_result_budget_tokens: None,
+                    ..Default::default()
+                },
+                serde_json::Value::Null,
+                io_large_window(),
+            )
+            .expect("valid config creates session");
 
         assert!(matches!(eng.next_action(&h), AgentAction::CallModel(_)));
         eng.submit_model_response(
@@ -2308,41 +1943,33 @@ mod tests {
             .find(|message| message.role == AgentRole::Assistant)
             .expect("assistant message");
         assert_eq!(
-            assistant
-                .metadata
-                .get("provider_reasoning")
-                .and_then(|value| value.get("reasoning_content"))
-                .and_then(|value| value.as_str()),
+            assistant.metadata.provider_reasoning_content(),
             Some("need tool output first"),
         );
     }
 
     #[test]
     fn three_tool_happy_path() {
-        let eng = AgentEngine::new(
-            Arc::new(PanicTransport),
-            Arc::new(RecordingExecutor {
-                results: Mutex::new(Vec::new()),
-            }),
-            Arc::new(NoOpSummarizer),
-        );
-        let h = eng.create_session(
-            vec![AgentMessage {
-                id: "u1".into(),
-                role: AgentRole::User,
-                content: "hi".into(),
-                metadata: serde_json::Value::Null,
-            }],
-            AgentConfig::default(),
-            SessionCapabilities {
-                summarization_allowed: false,
-                kv_fixed: false,
-                tool_result_budget_tokens: None,
-                ..Default::default()
-            },
-            serde_json::Value::Null,
-            io_large_window(),
-        );
+        let eng = AgentEngine::new();
+        let h = eng
+            .create_session(
+                vec![AgentMessage {
+                    id: "u1".into(),
+                    role: AgentRole::User,
+                    content: "hi".into(),
+                    metadata: MessageMeta::new(),
+                }],
+                AgentConfig::default(),
+                SessionCapabilities {
+                    summarization_allowed: false,
+                    kv_fixed: false,
+                    tool_result_budget_tokens: None,
+                    ..Default::default()
+                },
+                serde_json::Value::Null,
+                io_large_window(),
+            )
+            .expect("valid config creates session");
 
         assert!(matches!(eng.next_action(&h), AgentAction::CallModel(_)));
         eng.submit_model_response(
@@ -2392,33 +2019,29 @@ mod tests {
 
     #[test]
     fn tool_results_matched_by_call_id_not_position() {
-        let eng = AgentEngine::new(
-            Arc::new(PanicTransport),
-            Arc::new(RecordingExecutor {
-                results: Mutex::new(Vec::new()),
-            }),
-            Arc::new(NoOpSummarizer),
-        );
-        let h = eng.create_session(
-            vec![AgentMessage {
-                id: "u1".into(),
-                role: AgentRole::User,
-                content: "hi".into(),
-                metadata: serde_json::Value::Null,
-            }],
-            AgentConfig {
-                tool_semantics: crate::tool_semantics::test_fixture_enclave_semantics(),
-                ..AgentConfig::default()
-            },
-            SessionCapabilities {
-                summarization_allowed: false,
-                kv_fixed: false,
-                tool_result_budget_tokens: None,
-                ..Default::default()
-            },
-            serde_json::Value::Null,
-            io_large_window(),
-        );
+        let eng = AgentEngine::new();
+        let h = eng
+            .create_session(
+                vec![AgentMessage {
+                    id: "u1".into(),
+                    role: AgentRole::User,
+                    content: "hi".into(),
+                    metadata: MessageMeta::new(),
+                }],
+                AgentConfig {
+                    tool_semantics: crate::tool_semantics::test_fixture_enclave_semantics(),
+                    ..AgentConfig::default()
+                },
+                SessionCapabilities {
+                    summarization_allowed: false,
+                    kv_fixed: false,
+                    tool_result_budget_tokens: None,
+                    ..Default::default()
+                },
+                serde_json::Value::Null,
+                io_large_window(),
+            )
+            .expect("valid config creates session");
         let _ = eng.next_action(&h);
         eng.submit_model_response(
             &h,
@@ -2476,7 +2099,7 @@ mod tests {
             c1_msg.content
         );
         assert_eq!(
-            c1_msg.metadata.get("tool_name").and_then(|v| v.as_str()),
+            c1_msg.metadata.tool_name(),
             Some("web_search"),
             "c1 tool_name metadata paired with wrong call"
         );
@@ -2492,7 +2115,7 @@ mod tests {
             c2_msg.content
         );
         assert_eq!(
-            c2_msg.metadata.get("tool_name").and_then(|v| v.as_str()),
+            c2_msg.metadata.tool_name(),
             Some("web_extract"),
             "c2 tool_name metadata paired with wrong call"
         );
@@ -2500,30 +2123,26 @@ mod tests {
 
     #[test]
     fn missing_tool_result_synthesizes_error_for_provider_replay() {
-        let eng = AgentEngine::new(
-            Arc::new(PanicTransport),
-            Arc::new(RecordingExecutor {
-                results: Mutex::new(Vec::new()),
-            }),
-            Arc::new(NoOpSummarizer),
-        );
-        let h = eng.create_session(
-            vec![AgentMessage {
-                id: "u1".into(),
-                role: AgentRole::User,
-                content: "hi".into(),
-                metadata: serde_json::Value::Null,
-            }],
-            AgentConfig::default(),
-            SessionCapabilities {
-                summarization_allowed: false,
-                kv_fixed: false,
-                tool_result_budget_tokens: None,
-                ..Default::default()
-            },
-            serde_json::Value::Null,
-            io_large_window(),
-        );
+        let eng = AgentEngine::new();
+        let h = eng
+            .create_session(
+                vec![AgentMessage {
+                    id: "u1".into(),
+                    role: AgentRole::User,
+                    content: "hi".into(),
+                    metadata: MessageMeta::new(),
+                }],
+                AgentConfig::default(),
+                SessionCapabilities {
+                    summarization_allowed: false,
+                    kv_fixed: false,
+                    tool_result_budget_tokens: None,
+                    ..Default::default()
+                },
+                serde_json::Value::Null,
+                io_large_window(),
+            )
+            .expect("valid config creates session");
         let _ = eng.next_action(&h);
         eng.submit_model_response(
             &h,
@@ -2575,33 +2194,29 @@ mod tests {
 
     #[test]
     fn fuzzy_repair_web_seach() {
-        let eng = AgentEngine::new(
-            Arc::new(PanicTransport),
-            Arc::new(RecordingExecutor {
-                results: Mutex::new(Vec::new()),
-            }),
-            Arc::new(NoOpSummarizer),
-        );
-        let h = eng.create_session(
-            vec![AgentMessage {
-                id: "u1".into(),
-                role: AgentRole::User,
-                content: "hi".into(),
-                metadata: serde_json::Value::Null,
-            }],
-            AgentConfig {
-                tool_semantics: crate::tool_semantics::test_fixture_enclave_semantics(),
-                ..AgentConfig::default()
-            },
-            SessionCapabilities {
-                summarization_allowed: false,
-                kv_fixed: false,
-                tool_result_budget_tokens: None,
-                ..Default::default()
-            },
-            serde_json::Value::Null,
-            io_large_window(),
-        );
+        let eng = AgentEngine::new();
+        let h = eng
+            .create_session(
+                vec![AgentMessage {
+                    id: "u1".into(),
+                    role: AgentRole::User,
+                    content: "hi".into(),
+                    metadata: MessageMeta::new(),
+                }],
+                AgentConfig {
+                    tool_semantics: crate::tool_semantics::test_fixture_enclave_semantics(),
+                    ..AgentConfig::default()
+                },
+                SessionCapabilities {
+                    summarization_allowed: false,
+                    kv_fixed: false,
+                    tool_result_budget_tokens: None,
+                    ..Default::default()
+                },
+                serde_json::Value::Null,
+                io_large_window(),
+            )
+            .expect("valid config creates session");
         let _ = eng.next_action(&h);
         eng.submit_model_response(
             &h,
@@ -2627,32 +2242,30 @@ mod tests {
 
     #[test]
     fn max_turns_disallows_tools_but_still_calls_model() {
-        let mut cfg = AgentConfig::default();
-        cfg.max_turns = 1;
-        let eng = AgentEngine::new(
-            Arc::new(PanicTransport),
-            Arc::new(RecordingExecutor {
-                results: Mutex::new(Vec::new()),
-            }),
-            Arc::new(NoOpSummarizer),
-        );
-        let h = eng.create_session(
-            vec![AgentMessage {
-                id: "u1".into(),
-                role: AgentRole::User,
-                content: "hi".into(),
-                metadata: serde_json::Value::Null,
-            }],
-            cfg,
-            SessionCapabilities {
-                summarization_allowed: false,
-                kv_fixed: false,
-                tool_result_budget_tokens: None,
-                ..Default::default()
-            },
-            serde_json::Value::Null,
-            io_large_window(),
-        );
+        let cfg = AgentConfig {
+            max_turns: 1,
+            ..Default::default()
+        };
+        let eng = AgentEngine::new();
+        let h = eng
+            .create_session(
+                vec![AgentMessage {
+                    id: "u1".into(),
+                    role: AgentRole::User,
+                    content: "hi".into(),
+                    metadata: MessageMeta::new(),
+                }],
+                cfg,
+                SessionCapabilities {
+                    summarization_allowed: false,
+                    kv_fixed: false,
+                    tool_result_budget_tokens: None,
+                    ..Default::default()
+                },
+                serde_json::Value::Null,
+                io_large_window(),
+            )
+            .expect("valid config creates session");
         let AgentAction::CallModel(r1) = eng.next_action(&h) else {
             panic!("expected model");
         };
@@ -2690,25 +2303,21 @@ mod tests {
 
     #[test]
     fn cancel_returns_failed() {
-        let eng = AgentEngine::new(
-            Arc::new(PanicTransport),
-            Arc::new(RecordingExecutor {
-                results: Mutex::new(Vec::new()),
-            }),
-            Arc::new(NoOpSummarizer),
-        );
-        let h = eng.create_session(
-            vec![],
-            AgentConfig::default(),
-            SessionCapabilities {
-                summarization_allowed: false,
-                kv_fixed: false,
-                tool_result_budget_tokens: None,
-                ..Default::default()
-            },
-            serde_json::Value::Null,
-            io_large_window(),
-        );
+        let eng = AgentEngine::new();
+        let h = eng
+            .create_session(
+                vec![],
+                AgentConfig::default(),
+                SessionCapabilities {
+                    summarization_allowed: false,
+                    kv_fixed: false,
+                    tool_result_budget_tokens: None,
+                    ..Default::default()
+                },
+                serde_json::Value::Null,
+                io_large_window(),
+            )
+            .expect("valid config creates session");
         eng.cancel(&h);
         assert!(matches!(
             eng.next_action(&h),
@@ -2719,44 +2328,40 @@ mod tests {
     #[test]
     fn preflight_compaction_on_oversized_history() {
         let big_pair = "hello ".repeat(400);
-        let eng = AgentEngine::new(
-            Arc::new(PanicTransport),
-            Arc::new(RecordingExecutor {
-                results: Mutex::new(Vec::new()),
-            }),
-            Arc::new(NoOpSummarizer),
-        );
-        let h = eng.create_session(
-            vec![
-                AgentMessage {
-                    id: "u0".into(),
-                    role: AgentRole::User,
-                    content: big_pair.clone(),
-                    metadata: serde_json::Value::Null,
+        let eng = AgentEngine::new();
+        let h = eng
+            .create_session(
+                vec![
+                    AgentMessage {
+                        id: "u0".into(),
+                        role: AgentRole::User,
+                        content: big_pair.clone(),
+                        metadata: MessageMeta::new(),
+                    },
+                    AgentMessage {
+                        id: "a0".into(),
+                        role: AgentRole::Assistant,
+                        content: big_pair,
+                        metadata: MessageMeta::new(),
+                    },
+                    AgentMessage {
+                        id: "u1".into(),
+                        role: AgentRole::User,
+                        content: "tail".into(),
+                        metadata: MessageMeta::new(),
+                    },
+                ],
+                AgentConfig::default(),
+                SessionCapabilities {
+                    summarization_allowed: false,
+                    kv_fixed: false,
+                    tool_result_budget_tokens: None,
+                    ..Default::default()
                 },
-                AgentMessage {
-                    id: "a0".into(),
-                    role: AgentRole::Assistant,
-                    content: big_pair,
-                    metadata: serde_json::Value::Null,
-                },
-                AgentMessage {
-                    id: "u1".into(),
-                    role: AgentRole::User,
-                    content: "tail".into(),
-                    metadata: serde_json::Value::Null,
-                },
-            ],
-            AgentConfig::default(),
-            SessionCapabilities {
-                summarization_allowed: false,
-                kv_fixed: false,
-                tool_result_budget_tokens: None,
-                ..Default::default()
-            },
-            serde_json::Value::Null,
-            io_small_window(),
-        );
+                serde_json::Value::Null,
+                io_small_window(),
+            )
+            .expect("valid config creates session");
         let _ = eng.next_action(&h);
         assert!(!h.lock_inner().session.compaction_log.is_empty());
     }
@@ -2764,44 +2369,40 @@ mod tests {
     #[test]
     fn kv_fixed_emits_invalidated_on_compact() {
         let big_pair = "hello ".repeat(400);
-        let eng = AgentEngine::new(
-            Arc::new(PanicTransport),
-            Arc::new(RecordingExecutor {
-                results: Mutex::new(Vec::new()),
-            }),
-            Arc::new(NoOpSummarizer),
-        );
-        let h = eng.create_session(
-            vec![
-                AgentMessage {
-                    id: "u0".into(),
-                    role: AgentRole::User,
-                    content: big_pair.clone(),
-                    metadata: serde_json::Value::Null,
+        let eng = AgentEngine::new();
+        let h = eng
+            .create_session(
+                vec![
+                    AgentMessage {
+                        id: "u0".into(),
+                        role: AgentRole::User,
+                        content: big_pair.clone(),
+                        metadata: MessageMeta::new(),
+                    },
+                    AgentMessage {
+                        id: "a0".into(),
+                        role: AgentRole::Assistant,
+                        content: big_pair,
+                        metadata: MessageMeta::new(),
+                    },
+                    AgentMessage {
+                        id: "u1".into(),
+                        role: AgentRole::User,
+                        content: "tail".into(),
+                        metadata: MessageMeta::new(),
+                    },
+                ],
+                AgentConfig::default(),
+                SessionCapabilities {
+                    summarization_allowed: false,
+                    kv_fixed: true,
+                    tool_result_budget_tokens: None,
+                    ..Default::default()
                 },
-                AgentMessage {
-                    id: "a0".into(),
-                    role: AgentRole::Assistant,
-                    content: big_pair,
-                    metadata: serde_json::Value::Null,
-                },
-                AgentMessage {
-                    id: "u1".into(),
-                    role: AgentRole::User,
-                    content: "tail".into(),
-                    metadata: serde_json::Value::Null,
-                },
-            ],
-            AgentConfig::default(),
-            SessionCapabilities {
-                summarization_allowed: false,
-                kv_fixed: true,
-                tool_result_budget_tokens: None,
-                ..Default::default()
-            },
-            serde_json::Value::Null,
-            io_small_window(),
-        );
+                serde_json::Value::Null,
+                io_small_window(),
+            )
+            .expect("valid config creates session");
         let _ = eng.next_action(&h);
         let evs = eng.drain_events(&h);
         assert!(evs
@@ -2811,33 +2412,29 @@ mod tests {
 
     #[test]
     fn artifact_auto_finalize_then_finished() {
-        let eng = AgentEngine::new(
-            Arc::new(PanicTransport),
-            Arc::new(RecordingExecutor {
-                results: Mutex::new(Vec::new()),
-            }),
-            Arc::new(NoOpSummarizer),
-        );
-        let h = eng.create_session(
-            vec![AgentMessage {
-                id: "u1".into(),
-                role: AgentRole::User,
-                content: "hi".into(),
-                metadata: serde_json::Value::Null,
-            }],
-            AgentConfig {
-                tool_semantics: crate::tool_semantics::test_fixture_enclave_semantics(),
-                ..AgentConfig::default()
-            },
-            SessionCapabilities {
-                summarization_allowed: false,
-                kv_fixed: false,
-                tool_result_budget_tokens: None,
-                ..Default::default()
-            },
-            serde_json::Value::Null,
-            io_large_window(),
-        );
+        let eng = AgentEngine::new();
+        let h = eng
+            .create_session(
+                vec![AgentMessage {
+                    id: "u1".into(),
+                    role: AgentRole::User,
+                    content: "hi".into(),
+                    metadata: MessageMeta::new(),
+                }],
+                AgentConfig {
+                    tool_semantics: crate::tool_semantics::test_fixture_enclave_semantics(),
+                    ..AgentConfig::default()
+                },
+                SessionCapabilities {
+                    summarization_allowed: false,
+                    kv_fixed: false,
+                    tool_result_budget_tokens: None,
+                    ..Default::default()
+                },
+                serde_json::Value::Null,
+                io_large_window(),
+            )
+            .expect("valid config creates session");
 
         let turns_before = eng.next_action(&h);
         let AgentAction::CallModel(_) = turns_before else {
@@ -2906,33 +2503,29 @@ mod tests {
 
     #[test]
     fn artifact_stop_tool_response_auto_finalizes_after_tool_result() {
-        let eng = AgentEngine::new(
-            Arc::new(PanicTransport),
-            Arc::new(RecordingExecutor {
-                results: Mutex::new(Vec::new()),
-            }),
-            Arc::new(NoOpSummarizer),
-        );
-        let h = eng.create_session(
-            vec![AgentMessage {
-                id: "u1".into(),
-                role: AgentRole::User,
-                content: "hi".into(),
-                metadata: serde_json::Value::Null,
-            }],
-            AgentConfig {
-                tool_semantics: crate::tool_semantics::test_fixture_enclave_semantics(),
-                ..AgentConfig::default()
-            },
-            SessionCapabilities {
-                summarization_allowed: false,
-                kv_fixed: false,
-                tool_result_budget_tokens: None,
-                ..Default::default()
-            },
-            serde_json::Value::Null,
-            io_large_window(),
-        );
+        let eng = AgentEngine::new();
+        let h = eng
+            .create_session(
+                vec![AgentMessage {
+                    id: "u1".into(),
+                    role: AgentRole::User,
+                    content: "hi".into(),
+                    metadata: MessageMeta::new(),
+                }],
+                AgentConfig {
+                    tool_semantics: crate::tool_semantics::test_fixture_enclave_semantics(),
+                    ..AgentConfig::default()
+                },
+                SessionCapabilities {
+                    summarization_allowed: false,
+                    kv_fixed: false,
+                    tool_result_budget_tokens: None,
+                    ..Default::default()
+                },
+                serde_json::Value::Null,
+                io_large_window(),
+            )
+            .expect("valid config creates session");
 
         assert!(matches!(eng.next_action(&h), AgentAction::CallModel(_)));
         eng.submit_model_response(
@@ -3014,33 +2607,29 @@ mod tests {
 
     #[test]
     fn tb_10_seed_guardrails_auto_finalize_repro() {
-        let eng = AgentEngine::new(
-            Arc::new(PanicTransport),
-            Arc::new(RecordingExecutor {
-                results: Mutex::new(Vec::new()),
-            }),
-            Arc::new(NoOpSummarizer),
-        );
-        let h = eng.create_session(
-            vec![AgentMessage {
-                id: "u1".into(),
-                role: AgentRole::User,
-                content: "hi".into(),
-                metadata: serde_json::Value::Null,
-            }],
-            AgentConfig {
-                tool_semantics: crate::tool_semantics::test_fixture_enclave_semantics(),
-                ..AgentConfig::default()
-            },
-            SessionCapabilities {
-                summarization_allowed: false,
-                kv_fixed: false,
-                tool_result_budget_tokens: None,
-                ..Default::default()
-            },
-            serde_json::Value::Null,
-            io_large_window(),
-        );
+        let eng = AgentEngine::new();
+        let h = eng
+            .create_session(
+                vec![AgentMessage {
+                    id: "u1".into(),
+                    role: AgentRole::User,
+                    content: "hi".into(),
+                    metadata: MessageMeta::new(),
+                }],
+                AgentConfig {
+                    tool_semantics: crate::tool_semantics::test_fixture_enclave_semantics(),
+                    ..AgentConfig::default()
+                },
+                SessionCapabilities {
+                    summarization_allowed: false,
+                    kv_fixed: false,
+                    tool_result_budget_tokens: None,
+                    ..Default::default()
+                },
+                serde_json::Value::Null,
+                io_large_window(),
+            )
+            .expect("valid config creates session");
         h.integration_test_seed_guardrails(3, 0, 0, vec![]);
         let _ = eng.next_action(&h);
         eng.submit_model_response(
@@ -3145,32 +2734,274 @@ mod tests {
 
     #[test]
     fn drain_events_clears_buffer() {
-        let eng = AgentEngine::new(
-            Arc::new(PanicTransport),
-            Arc::new(RecordingExecutor {
-                results: Mutex::new(Vec::new()),
-            }),
-            Arc::new(NoOpSummarizer),
-        );
-        let h = eng.create_session(
-            vec![AgentMessage {
-                id: "u1".into(),
-                role: AgentRole::User,
-                content: "hi".into(),
-                metadata: serde_json::Value::Null,
-            }],
-            AgentConfig::default(),
-            SessionCapabilities {
-                summarization_allowed: false,
-                kv_fixed: false,
-                tool_result_budget_tokens: None,
-                ..Default::default()
-            },
-            serde_json::Value::Null,
-            io_large_window(),
-        );
+        let eng = AgentEngine::new();
+        let h = eng
+            .create_session(
+                vec![AgentMessage {
+                    id: "u1".into(),
+                    role: AgentRole::User,
+                    content: "hi".into(),
+                    metadata: MessageMeta::new(),
+                }],
+                AgentConfig::default(),
+                SessionCapabilities {
+                    summarization_allowed: false,
+                    kv_fixed: false,
+                    tool_result_budget_tokens: None,
+                    ..Default::default()
+                },
+                serde_json::Value::Null,
+                io_large_window(),
+            )
+            .expect("valid config creates session");
         let _ = eng.next_action(&h);
         assert!(!eng.drain_events(&h).is_empty());
         assert!(eng.drain_events(&h).is_empty());
+    }
+
+    #[test]
+    fn create_session_rejects_duplicate_name_struct_literal() {
+        // ENC-297 J1: an invalid struct-literal config (normalized-duplicate
+        // tool names) fails session creation — no live session runs with a
+        // stale or empty catalog.
+        use crate::catalog::ToolSpec;
+        use crate::tool_semantics::{ToolCatalogConfig, ToolSemanticsConfig};
+
+        let eng = AgentEngine::new();
+        let semantics = ToolSemanticsConfig {
+            catalog: ToolCatalogConfig {
+                tools: vec![
+                    ToolSpec {
+                        name: crate::tool_name::ToolName::new("web_search").expect("valid name"),
+                        aliases: Vec::new(),
+                        reproducible: true,
+                        schema_hint: None,
+                    },
+                    ToolSpec {
+                        name: crate::tool_name::ToolName::new("web-search").expect("valid name"),
+                        aliases: Vec::new(),
+                        reproducible: true,
+                        schema_hint: None,
+                    },
+                ],
+            },
+            ..ToolSemanticsConfig::agnostic()
+        };
+        let config = AgentConfig {
+            tool_semantics: semantics,
+            ..AgentConfig::default()
+        };
+        let error = match eng.create_session(
+            vec![],
+            config,
+            SessionCapabilities::default(),
+            serde_json::Value::Null,
+            io_large_window(),
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("duplicate tool names must fail session creation"),
+        };
+        assert!(
+            matches!(
+                error,
+                crate::tool_semantics::ToolSemanticsError::DuplicateToolName { .. }
+            ),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn create_session_consumes_tool_inputs_into_universe() {
+        // ENC-304 fix pass (M3): create_session CONSUMES the boundary
+        // tool inputs — the stored config/io tool fields are reset to
+        // boundary-input remnants and the universe is the live tool
+        // world; `effective_tool_config` re-derives a tool-aware config
+        // from the universe for `&AgentConfig` consumers.
+        let eng = AgentEngine::new();
+        let io = SessionIoParams::new(
+            "anthropic".into(),
+            200_000,
+            r#"[{"name":"web_search","parameters":{}}]"#.into(),
+            "sys".into(),
+        )
+        .expect("valid io params");
+        let h = eng
+            .create_session(
+                vec![],
+                AgentConfig {
+                    tool_semantics: crate::tool_semantics::test_fixture_enclave_semantics(),
+                    ..AgentConfig::default()
+                },
+                SessionCapabilities::default(),
+                serde_json::Value::Null,
+                io,
+            )
+            .expect("valid config creates session");
+
+        let guard = h.lock_inner();
+        // Stored copies consumed/reset.
+        assert!(guard.io.schemas.active.is_empty());
+        assert!(guard.config.tool_semantics.catalog.tools.is_empty());
+        assert!(guard.config.tool_catalog.is_empty());
+        // The universe holds the live world.
+        assert_eq!(
+            guard.universe.active_names(),
+            &[crate::tool_name::ToolName::new("web_search").expect("valid name")]
+        );
+        assert_eq!(guard.universe.catalog().len(), 20);
+        // The effective config carries universe-derived tool data.
+        let effective = guard.effective_tool_config();
+        assert_eq!(effective.tool_catalog.len(), 20);
+        assert_eq!(effective.tool_semantics.catalog.tools.len(), 20);
+    }
+
+    fn frg14_squash(
+        append_tool_name: &str,
+        total_blocks_result_field: &str,
+    ) -> ArtifactSquashSemantics {
+        ArtifactSquashSemantics {
+            // The empty-name test exercises the never-engage guard via the
+            // lenient sentinel; every other caller passes a valid name.
+            append_tool_name: crate::tool_name::ToolName::new(append_tool_name)
+                .unwrap_or_else(|_| crate::tool_name::ToolName::from_raw_lenient(append_tool_name)),
+            id_field: "docId".into(),
+            blocks_field: "chunks".into(),
+            total_blocks_result_field: total_blocks_result_field.into(),
+            status_field: "status".into(),
+            success_status_value: "success".into(),
+            summary_template: "t".into(),
+            continuation_instruction: "c".into(),
+            snippet_max_chars: 200,
+        }
+    }
+
+    fn frg14_msg(content: &str, metadata: MessageMeta) -> AgentMessage {
+        AgentMessage {
+            id: "m".into(),
+            role: AgentRole::Assistant,
+            content: content.into(),
+            metadata,
+        }
+    }
+
+    // ENC-293: content alone is inert — detection reads `raw_tool_calls`
+    // metadata only, so tool-name mentions and total-field payloads without
+    // metadata no longer engage the gate.
+    #[test]
+    fn frg14_append_context_custom_content_alone_inert() {
+        let squash = frg14_squash("write_doc", "chunkCount");
+        let messages = vec![frg14_msg(
+            r#"call:write_doc{"docId":"1","chunks":[]}"#,
+            MessageMeta::new(),
+        )];
+        assert!(!session_has_append_context(&messages, Some(&squash)));
+    }
+
+    #[test]
+    fn frg14_append_context_custom_raw_tool_call_match() {
+        let squash = frg14_squash("write_doc", "chunkCount");
+        // Decoy content names a different tool: the metadata is authoritative.
+        let messages = vec![frg14_msg(
+            "call:other_tool{}",
+            MessageMeta::new().with_raw_tool_calls(vec![RawToolCall {
+                id: None,
+                name: "write_doc".into(),
+                arguments_json: "{}".into(),
+            }]),
+        )];
+        assert!(session_has_append_context(&messages, Some(&squash)));
+    }
+
+    #[test]
+    fn frg14_append_context_custom_total_field_alone_inert() {
+        let squash = frg14_squash("write_doc", "chunkCount");
+        let messages = vec![frg14_msg(
+            r#"{"status":"success","chunkCount":2}"#,
+            MessageMeta::new(),
+        )];
+        assert!(!session_has_append_context(&messages, Some(&squash)));
+    }
+
+    // ENC-293: prose that merely mentions the configured tool must not engage
+    // the gate (the old content arm misfired on exactly this shape).
+    #[test]
+    fn frg14_append_context_custom_prose_mention_inert() {
+        let squash = frg14_squash("write_doc", "chunkCount");
+        let messages = vec![frg14_msg(
+            "I will call write_doc next to append the chunkCount results",
+            MessageMeta::new(),
+        )];
+        assert!(!session_has_append_context(&messages, Some(&squash)));
+    }
+
+    #[test]
+    fn frg14_append_context_custom_ignores_legacy_literals() {
+        let squash = frg14_squash("write_doc", "chunkCount");
+        let messages = vec![
+            frg14_msg("call:append_blocks{}", MessageMeta::new()),
+            frg14_msg(r#"{"totalBlocks":1}"#, MessageMeta::new()),
+        ];
+        assert!(!session_has_append_context(&messages, Some(&squash)));
+    }
+
+    #[test]
+    fn frg14_append_context_none_never_engages() {
+        let messages = vec![
+            frg14_msg("call:append_blocks{}", MessageMeta::new()),
+            frg14_msg(r#"{"totalBlocks":1}"#, MessageMeta::new()),
+            frg14_msg(
+                "plain text",
+                MessageMeta::new().with_raw_tool_calls(vec![RawToolCall {
+                    id: None,
+                    name: "append_blocks".into(),
+                    arguments_json: "{}".into(),
+                }]),
+            ),
+        ];
+        assert!(!session_has_append_context(&messages, None));
+    }
+
+    #[test]
+    fn frg14_append_context_empty_fields_never_engage() {
+        let squash = frg14_squash("", "");
+        let messages = vec![
+            frg14_msg("call:append_blocks{}", MessageMeta::new()),
+            frg14_msg(r#"{"totalBlocks":1}"#, MessageMeta::new()),
+            frg14_msg(
+                "plain text",
+                MessageMeta::new().with_raw_tool_calls(vec![RawToolCall {
+                    id: None,
+                    name: "append_blocks".into(),
+                    arguments_json: "{}".into(),
+                }]),
+            ),
+        ];
+        assert!(!session_has_append_context(&messages, Some(&squash)));
+    }
+
+    // ENC-293: legacy literals engage only via the metadata path now;
+    // content-only legacy matches are inert.
+    #[test]
+    fn frg14_append_context_enclave_metadata_match() {
+        let squash = frg14_squash("append_blocks", "totalBlocks");
+        let via_metadata = vec![frg14_msg(
+            "plain assistant text",
+            MessageMeta::new().with_raw_tool_calls(vec![RawToolCall {
+                id: None,
+                name: "append_blocks".into(),
+                arguments_json: "{}".into(),
+            }]),
+        )];
+        assert!(session_has_append_context(&via_metadata, Some(&squash)));
+        let via_tool_content = vec![frg14_msg("call:append_blocks{}", MessageMeta::new())];
+        assert!(!session_has_append_context(
+            &via_tool_content,
+            Some(&squash)
+        ));
+        let via_total_content = vec![frg14_msg(r#"{"totalBlocks":1}"#, MessageMeta::new())];
+        assert!(!session_has_append_context(
+            &via_total_content,
+            Some(&squash)
+        ));
     }
 }

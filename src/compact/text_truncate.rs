@@ -8,7 +8,6 @@ use crate::events::{CompactionEvent, CompactionTier as TierEnum};
 use crate::message::AgentRole;
 use crate::session::{AgentConfig, AgentSession};
 use crate::truncate::truncate_message_content_to_tokens;
-use serde_json::json;
 
 pub struct TextTruncateCompactionTier;
 
@@ -76,6 +75,36 @@ fn target_token_budget(config: &AgentConfig, ctx: &CompactionContext) -> u32 {
     ratio_target.min(hard_ceiling)
 }
 
+/// Next single truncation step for the [`TextTruncateCompactionTier::apply`]
+/// driver loop: `Some((idx, new_content))` when truncating
+/// `session.messages[idx].content` to `new_content` makes progress, `None`
+/// when the loop should stop — either no truncatable message remains, or
+/// the best candidate cannot shrink further. The two stop cases share one
+/// driver behavior (break), so they share one representation.
+///
+/// This helper only answers the candidate question; the pressure re-check
+/// stays visibly in the driver.
+fn next_truncation(session: &AgentSession) -> Option<(usize, String)> {
+    let last_user = last_user_index(&session.messages);
+    let idx = first_truncatable_index(&session.messages, last_user)?;
+
+    let current_content = session.messages[idx].content.clone();
+    let current_tokens = crate::budget::count_tokens(&current_content);
+    if current_tokens <= 32 {
+        return None;
+    }
+    let next_tokens = (current_tokens / 2).max(32);
+    let (new_content, _) = truncate_message_content_to_tokens(&current_content, next_tokens);
+    if new_content == current_content {
+        return None;
+    }
+    let new_message_tokens = crate::budget::count_tokens(&new_content);
+    if new_message_tokens >= current_tokens {
+        return None;
+    }
+    Some((idx, new_content))
+}
+
 impl CompactionTier for TextTruncateCompactionTier {
     fn apply(
         &self,
@@ -93,40 +122,27 @@ impl CompactionTier for TextTruncateCompactionTier {
         }
 
         let mut changed = false;
+        // Pressure re-check, visibly in the driver: the loop only runs while
+        // the session is over budget, and each iteration applies one
+        // truncation step from `next_truncation`.
         while should_compact_at_token_threshold(
             &estimate_session_pressure(&session, config, ctx),
             target_tokens,
         ) {
             let pressure_before = estimate_session_pressure(&session, config, ctx).total_tokens;
-            let last_user = last_user_index(&session.messages);
-            let Some(idx) = first_truncatable_index(&session.messages, last_user) else {
+            let Some((idx, new_content)) = next_truncation(&session) else {
                 break;
             };
-
-            let current_content = session.messages[idx].content.clone();
-            let current_tokens = crate::budget::count_tokens(&current_content);
-            if current_tokens <= 32 {
-                break;
-            }
-            let next_tokens = (current_tokens / 2).max(32);
-            let (new_content, _) =
-                truncate_message_content_to_tokens(&current_content, next_tokens);
-            if new_content == current_content {
-                break;
-            }
-            let new_message_tokens = crate::budget::count_tokens(&new_content);
-            if new_message_tokens >= current_tokens {
-                break;
-            }
             let message = &mut session.messages[idx];
             message.content = new_content;
-            if !message.metadata.is_object() {
-                message.metadata = json!({});
-            }
-            if let Some(obj) = message.metadata.as_object_mut() {
-                obj.insert("compaction_tier".into(), json!(TierEnum::TextTruncate.to_string()));
-            }
+            message
+                .metadata
+                .set_compaction_tier(TierEnum::TextTruncate.to_string());
             let pressure_after = estimate_session_pressure(&session, config, ctx).total_tokens;
+            // A truncation that fails to relieve pressure stalls the
+            // tier without counting as progress (`changed` untouched),
+            // preserving the exact NotApplicable-vs-partial-progress
+            // distinction.
             if pressure_after >= pressure_before {
                 break;
             }
@@ -157,7 +173,7 @@ impl CompactionTier for TextTruncateCompactionTier {
 mod tests {
     use super::*;
     use crate::events::CompactionTrigger;
-    use crate::message::AgentMessage;
+    use crate::message::{AgentMessage, MessageMeta};
     use crate::policy::ContextPolicyTier;
     use serde_json::Value::Null;
 
@@ -184,7 +200,7 @@ mod tests {
             id: id.into(),
             role,
             content: content.into(),
-            metadata: Null,
+            metadata: MessageMeta::new(),
         }
     }
 
@@ -212,11 +228,10 @@ mod tests {
             CompactionOutcome::Applied(s, ev) => {
                 assert_eq!(ev.tier, TierEnum::TextTruncate);
                 assert!(ev.tokens_after < ev.tokens_before);
-                assert!(
-                    s.messages.iter().any(|m| {
-                        m.content.contains(crate::truncate::MESSAGE_TRUNCATION_NOTE)
-                    })
-                );
+                assert!(s
+                    .messages
+                    .iter()
+                    .any(|m| { m.content.contains(crate::truncate::MESSAGE_TRUNCATION_NOTE) }));
                 assert_eq!(s.messages[3].content, "latest question");
             }
             o => panic!("expected Applied, got {o:?}"),
@@ -224,11 +239,51 @@ mod tests {
     }
 
     #[test]
-    fn not_applicable_when_already_under_budget() {
+    fn applied_with_partial_progress_when_candidates_exhausted_while_still_over_budget() {
+        // The system prompt alone keeps pressure over budget, so once the
+        // single truncatable message is exhausted the loop stalls (breaks)
+        // with `changed == true`. That partial progress must stay Applied —
+        // never collapse into NotApplicable.
+        let system = "sys ".repeat(4000);
+        let big = "block ".repeat(500);
         let session = AgentSession::new(
-            vec![msg("u1", AgentRole::User, "short")],
+            vec![
+                msg("a1", AgentRole::Assistant, &big),
+                msg("u1", AgentRole::User, "latest question"),
+            ],
             Null,
         );
+        let cfg = AgentConfig::for_policy_tier(ContextPolicyTier::FixedKv);
+        let tier = TextTruncateCompactionTier;
+        let compaction_ctx = ctx(4096, &system);
+        let target = target_token_budget(&cfg, &compaction_ctx);
+        assert!(crate::budget::should_compact_at_token_threshold(
+            &estimate_session_pressure(&session, &cfg, &compaction_ctx),
+            target
+        ));
+        match tier.apply(session, &cfg, &compaction_ctx) {
+            CompactionOutcome::Applied(s, ev) => {
+                assert!(ev.tokens_after < ev.tokens_before);
+                assert!(s
+                    .messages
+                    .iter()
+                    .any(|m| m.content.contains(crate::truncate::MESSAGE_TRUNCATION_NOTE)));
+                // Stall: candidates exhausted but still over budget — yet Applied.
+                assert!(
+                    crate::budget::should_compact_at_token_threshold(
+                        &estimate_session_pressure(&s, &cfg, &compaction_ctx),
+                        target
+                    ),
+                    "expected stall: session should still be over budget after exhausting candidates"
+                );
+            }
+            o => panic!("expected Applied (partial progress), got {o:?}"),
+        }
+    }
+
+    #[test]
+    fn not_applicable_when_already_under_budget() {
+        let session = AgentSession::new(vec![msg("u1", AgentRole::User, "short")], Null);
         let cfg = AgentConfig::for_policy_tier(ContextPolicyTier::FixedKv);
         let out = TextTruncateCompactionTier.apply(session, &cfg, &ctx(4096, "tiny"));
         assert!(matches!(out, CompactionOutcome::NotApplicable));

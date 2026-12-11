@@ -1,75 +1,53 @@
 //! TDD Red — manual compact tests (S18, S24, E9).
 
-use std::sync::Arc;
-
 use agent_core::action::AgentAction;
 use agent_core::engine::{AgentEngine, SessionIoParams};
-use agent_core::events::{AgentError, AgentEvent, CompactionTrigger};
-use agent_core::host::{AgentToolExecutor, AgentTransport, NoOpSummarizer};
+use agent_core::events::{AgentEvent, CompactionTrigger};
 use agent_core::manual_compact::ManualCompactRequest;
-use agent_core::message::{AgentMessage, AgentRole, ToolCallRecord, ToolResultRecord};
+use agent_core::message::{AgentMessage, AgentRole, MessageMeta};
 use agent_core::session::{AgentConfig, SessionCapabilities};
-use agent_core::turn_io::{ModelRequest, ModelResponse, SummaryResult};
-
-struct PanicTransport;
-impl AgentTransport for PanicTransport {
-    fn complete_model_turn(&self, _: ModelRequest) -> Result<ModelResponse, AgentError> {
-        panic!("unused");
-    }
-}
-struct PanicExec;
-impl AgentToolExecutor for PanicExec {
-    fn execute_tools(&self, _: Vec<ToolCallRecord>) -> Result<Vec<ToolResultRecord>, AgentError> {
-        panic!("unused");
-    }
-}
+use agent_core::turn_io::{ModelResponse, SummaryResult};
 
 fn user_msg(id: &str, body: &str) -> AgentMessage {
     AgentMessage {
         id: id.into(),
         role: AgentRole::User,
         content: body.into(),
-        metadata: serde_json::Value::Null,
+        metadata: MessageMeta::new(),
     }
 }
 
 #[test]
 fn s18_manual_compact_uses_focus_instruction_and_emits_summary_request() {
-    let mut cfg = AgentConfig::default();
-    cfg.enable_manual_compact = true;
+    let cfg = AgentConfig {
+        enable_manual_compact: true,
+        ..Default::default()
+    };
     let caps = SessionCapabilities {
         summarization_allowed: true,
         kv_fixed: false,
         ..Default::default()
     };
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(PanicExec),
-        Arc::new(NoOpSummarizer),
-    );
-    let handle = eng.create_session(
-        vec![
-            user_msg("u0", "first"),
-            AgentMessage {
-                id: "a0".into(),
-                role: AgentRole::Assistant,
-                content: "ack".into(),
-                metadata: serde_json::Value::Null,
-            },
-            user_msg("u1", "tail"),
-        ],
-        cfg,
-        caps,
-        serde_json::Value::Null,
-        SessionIoParams {
-            provider: "anthropic".into(),
-            context_window_tokens: 200_000,
-            tool_catalog_json: "[]".into(),
-            tool_schema_registry_json: "[]".into(),
-            tools_schema_json: "[]".into(),
-            system_prompt: "sys".into(),
-        },
-    );
+    let eng = AgentEngine::new();
+    let handle = eng
+        .create_session(
+            vec![
+                user_msg("u0", "first"),
+                AgentMessage {
+                    id: "a0".into(),
+                    role: AgentRole::Assistant,
+                    content: "ack".into(),
+                    metadata: MessageMeta::new(),
+                },
+                user_msg("u1", "tail"),
+            ],
+            cfg,
+            caps,
+            serde_json::Value::Null,
+            SessionIoParams::new("anthropic".into(), 200_000, "[]".into(), "sys".into())
+                .expect("valid test io params"),
+        )
+        .expect("valid config creates session");
 
     let action = eng.request_manual_compact(
         &handle,
@@ -92,52 +70,46 @@ fn s18_manual_compact_uses_focus_instruction_and_emits_summary_request() {
 
 #[test]
 fn s24_pre_compact_and_post_compact_lifecycle_events_bracket_compaction() {
-    let mut cfg = AgentConfig::default();
-    cfg.threshold_ratio = 0.80;
+    let cfg = AgentConfig {
+        threshold_ratio: 0.80,
+        ..Default::default()
+    };
     let caps = SessionCapabilities {
         summarization_allowed: true,
         kv_fixed: false,
         ..Default::default()
     };
     let big = "hello ".repeat(400);
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(PanicExec),
-        Arc::new(NoOpSummarizer),
-    );
-    let handle = eng.create_session(
-        vec![
-            AgentMessage {
-                id: "u0".into(),
-                role: AgentRole::User,
-                content: big.clone(),
-                metadata: serde_json::Value::Null,
-            },
-            AgentMessage {
-                id: "a0".into(),
-                role: AgentRole::Assistant,
-                content: big.clone(),
-                metadata: serde_json::Value::Null,
-            },
-            AgentMessage {
-                id: "u1".into(),
-                role: AgentRole::User,
-                content: "tail".into(),
-                metadata: serde_json::Value::Null,
-            },
-        ],
-        cfg,
-        caps,
-        serde_json::Value::Null,
-        SessionIoParams {
-            provider: "anthropic".into(),
-            context_window_tokens: 256,
-            tool_catalog_json: "[]".into(),
-            tool_schema_registry_json: "[]".into(),
-            tools_schema_json: "[]".into(),
-            system_prompt: "sys".into(),
-        },
-    );
+    let eng = AgentEngine::new();
+    let handle = eng
+        .create_session(
+            vec![
+                AgentMessage {
+                    id: "u0".into(),
+                    role: AgentRole::User,
+                    content: big.clone(),
+                    metadata: MessageMeta::new(),
+                },
+                AgentMessage {
+                    id: "a0".into(),
+                    role: AgentRole::Assistant,
+                    content: big.clone(),
+                    metadata: MessageMeta::new(),
+                },
+                AgentMessage {
+                    id: "u1".into(),
+                    role: AgentRole::User,
+                    content: "tail".into(),
+                    metadata: MessageMeta::new(),
+                },
+            ],
+            cfg,
+            caps,
+            serde_json::Value::Null,
+            SessionIoParams::new("anthropic".into(), 256, "[]".into(), "sys".into())
+                .expect("valid test io params"),
+        )
+        .expect("valid config creates session");
     // Should fire preflight summary tier.
     let _ = eng.next_action(&handle);
     eng.submit_summary(
@@ -184,27 +156,21 @@ fn s24_pre_compact_and_post_compact_lifecycle_events_bracket_compaction() {
 
 #[test]
 fn e9_manual_compact_disabled_by_policy_returns_no_op() {
-    let mut cfg = AgentConfig::default();
-    cfg.enable_manual_compact = false;
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(PanicExec),
-        Arc::new(NoOpSummarizer),
-    );
-    let handle = eng.create_session(
-        vec![],
-        cfg,
-        SessionCapabilities::default(),
-        serde_json::Value::Null,
-        SessionIoParams {
-            provider: "anthropic".into(),
-            context_window_tokens: 200_000,
-            tool_catalog_json: "[]".into(),
-            tool_schema_registry_json: "[]".into(),
-            tools_schema_json: "[]".into(),
-            system_prompt: "sys".into(),
-        },
-    );
+    let cfg = AgentConfig {
+        enable_manual_compact: false,
+        ..Default::default()
+    };
+    let eng = AgentEngine::new();
+    let handle = eng
+        .create_session(
+            vec![],
+            cfg,
+            SessionCapabilities::default(),
+            serde_json::Value::Null,
+            SessionIoParams::new("anthropic".into(), 200_000, "[]".into(), "sys".into())
+                .expect("valid test io params"),
+        )
+        .expect("valid config creates session");
     let action = eng.request_manual_compact(
         &handle,
         ManualCompactRequest {
@@ -232,44 +198,41 @@ fn e9_manual_compact_disabled_by_policy_returns_no_op() {
 /// hit InvalidTransition after the summary round-trip rewrote the phase.
 #[test]
 fn manual_compact_mid_model_turn_is_deferred_as_noop() {
-    let mut cfg = AgentConfig::default();
-    cfg.enable_manual_compact = true;
+    let cfg = AgentConfig {
+        enable_manual_compact: true,
+        ..Default::default()
+    };
     let caps = SessionCapabilities {
         summarization_allowed: true,
         kv_fixed: false,
         ..Default::default()
     };
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(PanicExec),
-        Arc::new(NoOpSummarizer),
-    );
-    let handle = eng.create_session(
-        vec![
-            user_msg("u0", &"long context ".repeat(64)),
-            AgentMessage {
-                id: "a0".into(),
-                role: AgentRole::Assistant,
-                content: "ack".repeat(64),
-                metadata: serde_json::Value::Null,
-            },
-            user_msg("u1", "tail"),
-        ],
-        cfg,
-        caps,
-        serde_json::Value::Null,
-        SessionIoParams {
-            provider: "anthropic".into(),
-            context_window_tokens: 200_000,
-            tool_catalog_json: "[]".into(),
-            tool_schema_registry_json: "[]".into(),
-            tools_schema_json: "[]".into(),
-            system_prompt: "sys".into(),
-        },
-    );
+    let eng = AgentEngine::new();
+    let handle = eng
+        .create_session(
+            vec![
+                user_msg("u0", &"long context ".repeat(64)),
+                AgentMessage {
+                    id: "a0".into(),
+                    role: AgentRole::Assistant,
+                    content: "ack".repeat(64),
+                    metadata: MessageMeta::new(),
+                },
+                user_msg("u1", "tail"),
+            ],
+            cfg,
+            caps,
+            serde_json::Value::Null,
+            SessionIoParams::new("anthropic".into(), 200_000, "[]".into(), "sys".into())
+                .expect("valid test io params"),
+        )
+        .expect("valid config creates session");
 
     // Engine is now AwaitingModel.
-    assert!(matches!(eng.next_action(&handle), AgentAction::CallModel(_)));
+    assert!(matches!(
+        eng.next_action(&handle),
+        AgentAction::CallModel(_)
+    ));
 
     let action = eng.request_manual_compact(
         &handle,

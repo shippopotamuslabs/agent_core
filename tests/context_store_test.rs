@@ -1,36 +1,17 @@
 //! TDD Red — context store tests (S8, S9, S10, S23, E4, E5).
 
-use std::sync::Arc;
-
+use agent_core::action::AgentAction;
 use agent_core::compact::fifo::FifoCompactionTier;
 use agent_core::compact::history_snapshot::snapshot_history_range;
-use agent_core::compact::tool_spill::{
-    spill_tool_result_if_needed, DEFAULT_TOOL_OUTPUT_TTL_TURNS,
-};
+use agent_core::compact::tool_spill::{spill_tool_result_if_needed, DEFAULT_TOOL_OUTPUT_TTL_TURNS};
 use agent_core::compact::{
     CompactionContext, CompactionOutcome, CompactionTier as CompactionTierTrait,
 };
-use agent_core::action::AgentAction;
 use agent_core::context_store::{is_browsable_context_kind, ContextReferenceKind, ContextStore};
 use agent_core::engine::{AgentEngine, SessionIoParams};
 use agent_core::events::{AgentError, CompactionTrigger};
-use agent_core::host::{AgentToolExecutor, AgentTransport, NoOpSummarizer};
-use agent_core::message::{AgentMessage, AgentRole, ToolCallRecord, ToolResultRecord};
+use agent_core::message::{AgentMessage, AgentRole, MessageMeta, ToolCallRecord, ToolResultRecord};
 use agent_core::session::{AgentConfig, AgentSession, SessionCapabilities};
-use agent_core::turn_io::{ModelRequest, ModelResponse};
-
-struct PanicTransport;
-impl AgentTransport for PanicTransport {
-    fn complete_model_turn(&self, _: ModelRequest) -> Result<ModelResponse, AgentError> {
-        panic!("unused");
-    }
-}
-struct PanicExec;
-impl AgentToolExecutor for PanicExec {
-    fn execute_tools(&self, _: Vec<ToolCallRecord>) -> Result<Vec<ToolResultRecord>, AgentError> {
-        panic!("unused");
-    }
-}
 
 #[test]
 fn s8_oversized_tool_output_spills_to_context_reference() {
@@ -141,33 +122,27 @@ fn s9_raw_spilled_tool_output_can_be_read_by_reference_id() {
     // Drive the spill through the engine so the engine-owned ContextStore
     // is the one that holds the entry. Use a tiny spill threshold so any
     // realistic tool result triggers a spill.
-    let mut cfg = AgentConfig::default();
-    cfg.tool_spill_threshold_bytes = 10;
+    let cfg = AgentConfig {
+        tool_spill_threshold_bytes: 10,
+        ..Default::default()
+    };
 
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(PanicExec),
-        Arc::new(NoOpSummarizer),
-    );
-    let handle = eng.create_session(
-        vec![AgentMessage {
-            id: "u0".into(),
-            role: AgentRole::User,
-            content: "hi".into(),
-            metadata: serde_json::Value::Null,
-        }],
-        cfg,
-        SessionCapabilities::default(),
-        serde_json::Value::Null,
-        SessionIoParams {
-            provider: "anthropic".into(),
-            context_window_tokens: 200_000,
-            tool_catalog_json: "[]".into(),
-            tool_schema_registry_json: "[]".into(),
-            tools_schema_json: "[]".into(),
-            system_prompt: "sys".into(),
-        },
-    );
+    let eng = AgentEngine::new();
+    let handle = eng
+        .create_session(
+            vec![AgentMessage {
+                id: "u0".into(),
+                role: AgentRole::User,
+                content: "hi".into(),
+                metadata: MessageMeta::new(),
+            }],
+            cfg,
+            SessionCapabilities::default(),
+            serde_json::Value::Null,
+            SessionIoParams::new("anthropic".into(), 200_000, "[]".into(), "sys".into())
+                .expect("valid test io params"),
+        )
+        .expect("valid config creates session");
 
     // Advance to the awaiting-tools phase so we can submit a tool result.
     let _ = eng.next_action(&handle);
@@ -217,24 +192,24 @@ fn s9_raw_spilled_tool_output_can_be_read_by_reference_id() {
 #[test]
 fn s10_summarized_history_range_remains_searchable() {
     // Setup: session with a key decision in message a0.
-    let msgs = vec![
+    let msgs = [
         AgentMessage {
             id: "u0".into(),
             role: AgentRole::User,
             content: "hi".into(),
-            metadata: serde_json::Value::Null,
+            metadata: MessageMeta::new(),
         },
         AgentMessage {
             id: "a0".into(),
             role: AgentRole::Assistant,
             content: "decision: use ToolSpill before Micro".into(),
-            metadata: serde_json::Value::Null,
+            metadata: MessageMeta::new(),
         },
         AgentMessage {
             id: "u1".into(),
             role: AgentRole::User,
             content: "tail".into(),
-            metadata: serde_json::Value::Null,
+            metadata: MessageMeta::new(),
         },
     ];
     let mut store = ContextStore::default();
@@ -247,36 +222,35 @@ fn s10_summarized_history_range_remains_searchable() {
 
 #[test]
 fn browsable_context_references_exclude_infrastructure_kinds() {
-    let mut cfg = AgentConfig::default();
-    cfg.enable_tool_schema_deferral = true;
+    let cfg = AgentConfig {
+        enable_tool_schema_deferral: true,
+        ..Default::default()
+    };
     let caps = SessionCapabilities {
         tool_schema_deferral_supported: true,
         ..Default::default()
     };
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(PanicExec),
-        Arc::new(NoOpSummarizer),
-    );
-    let handle = eng.create_session(
-        vec![AgentMessage {
-            id: "u1".into(),
-            role: AgentRole::User,
-            content: "hi".into(),
-            metadata: serde_json::Value::Null,
-        }],
-        cfg,
-        caps,
-        serde_json::Value::Null,
-        SessionIoParams {
-            provider: "anthropic".into(),
-            context_window_tokens: 200_000,
-            tool_catalog_json: "[]".into(),
-            tool_schema_registry_json: "[]".into(),
-            tools_schema_json: r#"[{"name":"web_search"}]"#.into(),
-            system_prompt: "sys".into(),
-        },
-    );
+    let eng = AgentEngine::new();
+    let handle = eng
+        .create_session(
+            vec![AgentMessage {
+                id: "u1".into(),
+                role: AgentRole::User,
+                content: "hi".into(),
+                metadata: MessageMeta::new(),
+            }],
+            cfg,
+            caps,
+            serde_json::Value::Null,
+            SessionIoParams::new(
+                "anthropic".into(),
+                200_000,
+                r#"[{"name":"web_search"}]"#.into(),
+                "sys".into(),
+            )
+            .expect("valid test io params"),
+        )
+        .expect("valid config creates session");
 
     let req = match eng.next_action(&handle) {
         AgentAction::CallModel(req) => req,
@@ -289,41 +263,29 @@ fn browsable_context_references_exclude_infrastructure_kinds() {
         "model-facing refs must be browsable only: {:?}",
         req.context_references
     );
+    // ENC-296: the host-owned ToolSchema/ToolCatalogIndex kinds are deleted,
+    // so no infrastructure kind can appear here by construction — and the
+    // engine stashes no schema text, so the store holds nothing extra.
     assert!(
-        !req.context_references
-            .iter()
-            .any(|reference| reference.kind == ContextReferenceKind::ToolSchema),
-        "ToolSchema must not appear in browsable sidecar"
-    );
-    assert!(
-        !req.context_references
-            .iter()
-            .any(|reference| reference.kind == ContextReferenceKind::ToolCatalogIndex),
-        "ToolCatalogIndex must not appear in browsable sidecar"
+        eng.search_context_references(&handle, "web_search".into(), 5)
+            .is_empty(),
+        "no schema text may be stashed in the ContextStore"
     );
 }
 
 #[test]
 fn s23_terminal_output_references_share_retrieval_path() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(PanicExec),
-        Arc::new(NoOpSummarizer),
-    );
-    let handle = eng.create_session(
-        vec![],
-        AgentConfig::default(),
-        SessionCapabilities::default(),
-        serde_json::Value::Null,
-        SessionIoParams {
-            provider: "anthropic".into(),
-            context_window_tokens: 200_000,
-            tool_catalog_json: "[]".into(),
-            tool_schema_registry_json: "[]".into(),
-            tools_schema_json: "[]".into(),
-            system_prompt: "sys".into(),
-        },
-    );
+    let eng = AgentEngine::new();
+    let handle = eng
+        .create_session(
+            vec![],
+            AgentConfig::default(),
+            SessionCapabilities::default(),
+            serde_json::Value::Null,
+            SessionIoParams::new("anthropic".into(), 200_000, "[]".into(), "sys".into())
+                .expect("valid test io params"),
+        )
+        .expect("valid config creates session");
     let reference = eng.insert_terminal_output(
         &handle,
         "terminal-1".into(),
@@ -344,25 +306,17 @@ fn s23_terminal_output_references_share_retrieval_path() {
 
 #[test]
 fn e4_missing_context_reference_read_returns_not_found() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(PanicExec),
-        Arc::new(NoOpSummarizer),
-    );
-    let handle = eng.create_session(
-        vec![],
-        AgentConfig::default(),
-        SessionCapabilities::default(),
-        serde_json::Value::Null,
-        SessionIoParams {
-            provider: "anthropic".into(),
-            context_window_tokens: 200_000,
-            tool_catalog_json: "[]".into(),
-            tool_schema_registry_json: "[]".into(),
-            tools_schema_json: "[]".into(),
-            system_prompt: "sys".into(),
-        },
-    );
+    let eng = AgentEngine::new();
+    let handle = eng
+        .create_session(
+            vec![],
+            AgentConfig::default(),
+            SessionCapabilities::default(),
+            serde_json::Value::Null,
+            SessionIoParams::new("anthropic".into(), 200_000, "[]".into(), "sys".into())
+                .expect("valid test io params"),
+        )
+        .expect("valid config creates session");
     let err = eng
         .read_context_reference(&handle, "missing-ref".into())
         .expect_err("missing reference should error");
@@ -376,10 +330,12 @@ fn e4_missing_context_reference_read_returns_not_found() {
 
 #[test]
 fn e5_fifo_fails_when_required_snapshot_cannot_be_created() {
-    let mut cfg = AgentConfig::default();
-    cfg.require_snapshot_before_fifo = true;
-    cfg.enable_context_store = false; // disables snapshot creation
-    cfg.allow_fifo_on_preflight = true;
+    let cfg = AgentConfig {
+        require_snapshot_before_fifo: true,
+        enable_context_store: false, // disables snapshot creation
+        allow_fifo_on_preflight: true,
+        ..Default::default()
+    };
 
     let session = AgentSession::new(
         vec![
@@ -387,19 +343,19 @@ fn e5_fifo_fails_when_required_snapshot_cannot_be_created() {
                 id: "u0".into(),
                 role: AgentRole::User,
                 content: "hello world ".repeat(200),
-                metadata: serde_json::Value::Null,
+                metadata: MessageMeta::new(),
             },
             AgentMessage {
                 id: "a0".into(),
                 role: AgentRole::Assistant,
                 content: "ack ".repeat(200),
-                metadata: serde_json::Value::Null,
+                metadata: MessageMeta::new(),
             },
             AgentMessage {
                 id: "u1".into(),
                 role: AgentRole::User,
                 content: "tail".into(),
-                metadata: serde_json::Value::Null,
+                metadata: MessageMeta::new(),
             },
         ],
         serde_json::Value::Null,
@@ -420,7 +376,7 @@ fn e5_fifo_fails_when_required_snapshot_cannot_be_created() {
         suppress_summary_tier: false,
     };
 
-    let outcome = FifoCompactionTier::default().apply(session, &cfg, &ctx);
+    let outcome = FifoCompactionTier.apply(session, &cfg, &ctx);
     // Spec: outcome is CompactionFailed with tier="fifo",
     // reason="history snapshot required before fifo".
     assert!(
@@ -439,9 +395,11 @@ fn e5_fifo_fails_when_required_snapshot_cannot_be_created() {
 /// not garbage-collect store entries that retrieval hints still point at.
 #[test]
 fn spilled_reference_remains_readable_across_turn_compaction_passes() {
-    let mut cfg = AgentConfig::default();
-    cfg.tool_spill_threshold_bytes = 10;
-    cfg.allow_fifo_on_preflight = true;
+    let cfg = AgentConfig {
+        tool_spill_threshold_bytes: 10,
+        allow_fifo_on_preflight: true,
+        ..Default::default()
+    };
 
     let filler = "history ".repeat(220);
     let mut initial: Vec<AgentMessage> = Vec::new();
@@ -450,44 +408,36 @@ fn spilled_reference_remains_readable_across_turn_compaction_passes() {
             id: format!("u{i}"),
             role: AgentRole::User,
             content: filler.clone(),
-            metadata: serde_json::Value::Null,
+            metadata: MessageMeta::new(),
         });
         initial.push(AgentMessage {
             id: format!("a{i}"),
             role: AgentRole::Assistant,
             content: filler.clone(),
-            metadata: serde_json::Value::Null,
+            metadata: MessageMeta::new(),
         });
     }
     initial.push(AgentMessage {
         id: "u-tail".into(),
         role: AgentRole::User,
         content: "tail".into(),
-        metadata: serde_json::Value::Null,
+        metadata: MessageMeta::new(),
     });
 
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(PanicExec),
-        Arc::new(NoOpSummarizer),
-    );
-    let handle = eng.create_session(
-        initial,
-        cfg,
-        SessionCapabilities {
-            summarization_allowed: false,
-            ..Default::default()
-        },
-        serde_json::Value::Null,
-        SessionIoParams {
-            provider: "anthropic".into(),
-            context_window_tokens: 200_000,
-            tool_catalog_json: "[]".into(),
-            tool_schema_registry_json: "[]".into(),
-            tools_schema_json: "[]".into(),
-            system_prompt: "sys".into(),
-        },
-    );
+    let eng = AgentEngine::new();
+    let handle = eng
+        .create_session(
+            initial,
+            cfg,
+            SessionCapabilities {
+                summarization_allowed: false,
+                ..Default::default()
+            },
+            serde_json::Value::Null,
+            SessionIoParams::new("anthropic".into(), 200_000, "[]".into(), "sys".into())
+                .expect("valid test io params"),
+        )
+        .expect("valid config creates session");
 
     // First turn: spill a tool result into the store.
     let _ = eng.next_action(&handle);

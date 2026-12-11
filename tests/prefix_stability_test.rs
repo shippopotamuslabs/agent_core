@@ -5,67 +5,34 @@
 //! `ModelRequest.session_messages` between turns — the exact pattern that
 //! breaks xAI/OpenAI prompt-cache prefix.
 
-use std::sync::Arc;
-
 use agent_core::action::AgentAction;
-use agent_core::events::AgentError;
-use agent_core::host::{AgentToolExecutor, AgentTransport, NoOpSummarizer};
 use agent_core::lalr_harness::default_long_loop_io;
-use agent_core::message::{AgentMessage, ToolCallRecord, ToolResultRecord};
+use agent_core::message::{AgentMessage, MessageMeta, ToolResultRecord};
 use agent_core::session::{AgentConfig, SessionCapabilities};
 use agent_core::turn_io::{FinishReason, ModelRequest, ModelResponse, RawToolCall};
 use agent_core::{AgentEngine, SessionHandle};
 
-struct PanicTransport;
-impl AgentTransport for PanicTransport {
-    fn complete_model_turn(&self, _: ModelRequest) -> Result<ModelResponse, AgentError> {
-        panic!("transport callback unused: tests drive the engine directly")
-    }
-}
-
-struct NoopExecutor;
-impl AgentToolExecutor for NoopExecutor {
-    fn execute_tools(
-        &self,
-        calls: Vec<ToolCallRecord>,
-    ) -> Result<Vec<ToolResultRecord>, AgentError> {
-        Ok(calls
-            .into_iter()
-            .map(|c| ToolResultRecord {
-                call_id: c.call_id,
-                result_json: r#"{"status":"ok","payload":"small"}"#.into(),
-                truncated: false,
-                soft_failure: false,
-                activated_tool_names: Vec::new(),
-                result_metadata: None,
-            })
-            .collect())
-    }
-}
-
 /// Drive N tool rounds and capture the `ModelRequest` from each `CallModel`.
 fn capture_call_model_requests(rounds: u32) -> Vec<ModelRequest> {
-    let engine = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(NoopExecutor),
-        Arc::new(NoOpSummarizer),
-    );
-    let handle = engine.create_session(
-        vec![AgentMessage {
-            id: "u0".into(),
-            role: agent_core::message::AgentRole::User,
-            content: "Objective: ship long-loop v1. Decision: keep transcript stable.".into(),
-            metadata: serde_json::Value::Null,
-        }],
-        cache_friendly_config(),
-        SessionCapabilities {
-            summarization_allowed: true,
-            prompt_cache_supported: true,
-            ..Default::default()
-        },
-        serde_json::Value::Null,
-        default_long_loop_io(),
-    );
+    let engine = AgentEngine::new();
+    let handle = engine
+        .create_session(
+            vec![AgentMessage {
+                id: "u0".into(),
+                role: agent_core::message::AgentRole::User,
+                content: "Objective: ship long-loop v1. Decision: keep transcript stable.".into(),
+                metadata: MessageMeta::new(),
+            }],
+            cache_friendly_config(),
+            SessionCapabilities {
+                summarization_allowed: true,
+                prompt_cache_supported: true,
+                ..Default::default()
+            },
+            serde_json::Value::Null,
+            default_long_loop_io(),
+        )
+        .expect("valid config creates session");
 
     let mut requests = Vec::new();
     let tool_response = ModelResponse {
@@ -112,15 +79,17 @@ fn capture_call_model_requests(rounds: u32) -> Vec<ModelRequest> {
 
 /// Avoid early pressure-triggered compaction; we want pure append turns.
 fn cache_friendly_config() -> AgentConfig {
-    let mut config = AgentConfig::default();
-    config.enable_state_ledger = true;
-    config.enable_loop_hooks = false;
-    config.enable_pending_work_guard = false;
+    let mut config = AgentConfig {
+        enable_state_ledger: true,
+        enable_loop_hooks: false,
+        enable_pending_work_guard: false,
+        threshold_ratio: 0.99,
+        preflight_token_threshold: None,
+        mid_turn_token_threshold: None,
+        ..AgentConfig::default()
+    };
     config.long_loop.compact_every_n_tool_turns = 0;
     config.long_loop.summarize_after_tool_turns = 0;
-    config.threshold_ratio = 0.99;
-    config.preflight_token_threshold = None;
-    config.mid_turn_token_threshold = None;
     config
 }
 

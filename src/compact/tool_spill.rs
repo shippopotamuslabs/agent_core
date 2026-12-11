@@ -9,6 +9,7 @@ use crate::events::{CompactionEvent, CompactionTier as TierEnum};
 use crate::message::{AgentMessage, AgentRole};
 use crate::message::{ToolCallRecord, ToolResultRecord};
 use crate::session::{AgentConfig, AgentSession};
+use crate::tool_semantics::ArtifactSquashSemantics;
 
 use super::{CompactionContext, CompactionOutcome, CompactionTier};
 
@@ -31,9 +32,9 @@ pub fn activation_tools_from_retrieval_hint(retrieval_hint: &str) -> Vec<String>
 
 /// Construct the prompt-facing JSON envelope that replaces the raw result.
 ///
-/// The envelope intentionally contains the literal string `context_ref` so
-/// downstream message-content matchers (and the test asserting on `context_ref`)
-/// can detect a spilled message.
+/// ENC-293: spilled state is marked via `MessageMeta::mark_spilled` at spill
+/// time; nothing should re-detect a spilled message by sniffing the envelope
+/// for the literal `context_ref` key.
 fn spill_envelope(reference: &ContextReference) -> String {
     serde_json::json!({
         "context_ref": reference.id,
@@ -91,17 +92,37 @@ pub fn spill_tool_result_if_needed(
 }
 
 fn tool_message_reference_id(message: &AgentMessage) -> String {
-    let call_id = message
-        .metadata
-        .get("call_id")
-        .and_then(|value| value.as_str())
-        .unwrap_or(&message.id);
+    let call_id = message.metadata.call_id().unwrap_or(message.id.as_str());
     tool_output_reference_id(call_id)
+}
+
+/// ENC-293: the spill exemption no longer sniffs content for the
+/// `context_ref` envelope marker or the configured total-blocks field.
+/// Already-spilled messages are exempt via the `MessageMeta::is_spilled` flag
+/// set at spill time; squash-claimed success payloads are exempt via the one
+/// shared squash-tier classification
+/// (`artifact_squash::classify_append_message`), so large semantic results
+/// still reach `ArtifactSquashCompactionTier` instead of being spilled out
+/// from under it (see `s5_artifact_squash_is_preferred_over_fifo`).
+/// ENC-302: the exemption IS the squash engagement set, including the BASE
+/// total-field-presence guard for metadata-less results.
+fn is_squash_claimed_payload(
+    message: &AgentMessage,
+    squash: Option<&ArtifactSquashSemantics>,
+) -> bool {
+    use super::artifact_squash::{classify_append_message, ObservedAppend};
+    squash.is_some_and(|semantics| {
+        matches!(
+            classify_append_message(message, semantics),
+            ObservedAppend::Success { .. }
+        )
+    })
 }
 
 pub fn spill_tool_messages_in_session(
     store: &mut ContextStore,
     session: &mut AgentSession,
+    artifact_squash: Option<&ArtifactSquashSemantics>,
     threshold_bytes: usize,
     turn_index: u32,
     trigger: crate::events::CompactionTrigger,
@@ -116,8 +137,8 @@ pub fn spill_tool_messages_in_session(
     for message in &mut session.messages {
         if message.role != AgentRole::Tool
             || message.content.len() <= threshold_bytes
-            || message.content.contains("\"context_ref\"")
-            || message.content.contains("\"totalBlocks\"")
+            || message.metadata.is_spilled()
+            || is_squash_claimed_payload(message, artifact_squash)
         {
             continue;
         }
@@ -140,7 +161,7 @@ pub fn spill_tool_messages_in_session(
             expires_after_turn: Some(turn_index + DEFAULT_TOOL_OUTPUT_TTL_TURNS),
         };
         let inserted = store.insert_entry(entry);
-        message.content = spill_envelope(&inserted);
+        message.set_spilled_content(spill_envelope(&inserted));
         changed = true;
     }
 
@@ -175,5 +196,169 @@ impl CompactionTier for ToolSpillCompactionTier {
         // before the stateless pipeline executes.
         let _ = session;
         CompactionOutcome::NotApplicable
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::MessageMeta;
+    use crate::tool_semantics::ArtifactSquashSemantics;
+
+    fn frg14_squash(append_tool_name: &str, total_field: &str) -> ArtifactSquashSemantics {
+        ArtifactSquashSemantics {
+            append_tool_name: crate::tool_name::ToolName::new(append_tool_name)
+                .unwrap_or_else(|_| crate::tool_name::ToolName::from_raw_lenient(append_tool_name)),
+            id_field: "docId".into(),
+            blocks_field: "chunks".into(),
+            total_blocks_result_field: total_field.into(),
+            status_field: "status".into(),
+            success_status_value: "success".into(),
+            summary_template: "t".into(),
+            continuation_instruction: "c".into(),
+            snippet_max_chars: 200,
+        }
+    }
+
+    fn frg14_tool_session(content: &str) -> AgentSession {
+        frg14_tool_session_meta(content, MessageMeta::new())
+    }
+
+    fn frg14_tool_session_meta(content: &str, metadata: MessageMeta) -> AgentSession {
+        AgentSession::new(
+            vec![AgentMessage {
+                id: "t1".into(),
+                role: AgentRole::Tool,
+                content: content.into(),
+                metadata,
+            }],
+            serde_json::Value::Null,
+        )
+    }
+
+    fn frg14_spill(
+        session: &mut AgentSession,
+        store: &mut ContextStore,
+        squash: Option<&ArtifactSquashSemantics>,
+    ) -> Option<crate::events::CompactionEvent> {
+        spill_tool_messages_in_session(
+            store,
+            session,
+            squash,
+            16,
+            0,
+            crate::events::CompactionTrigger::PostToolResult,
+        )
+    }
+
+    // ENC-293: the total-field exemption is now the typed squash-claimed parse,
+    // not a field-name substring sniff. Squash inputs still reach the squash
+    // tier (see s5); everything else oversized spills and is flag-marked.
+    #[test]
+    fn frg14_spill_custom_total_field_exempt() {
+        let squash = frg14_squash("write_doc", "chunkCount");
+        let content =
+            r#"{"status":"success","chunkCount":3,"extra_padding":"0123456789"}"#.to_string();
+        let mut session = frg14_tool_session(&content);
+        let mut store = ContextStore::default();
+        let event = frg14_spill(&mut session, &mut store, Some(&squash));
+        assert!(event.is_none());
+        assert_eq!(session.messages[0].content, content);
+    }
+
+    // ENC-302 J1: a metadata-less success WITHOUT a total field is not
+    // squash-engaged (BASE guard), so it is not spill-exempt either.
+    #[test]
+    fn enc302_spill_metadata_less_success_without_total_not_exempt() {
+        let squash = frg14_squash("append_blocks", "totalBlocks");
+        let content = r#"{"status":"success","extra_padding":"0123456789"}"#.to_string();
+        let mut session = frg14_tool_session(&content);
+        let mut store = ContextStore::default();
+        let event = frg14_spill(&mut session, &mut store, Some(&squash));
+        assert!(event.is_some());
+        assert!(session.messages[0].content.contains("context_ref"));
+        assert!(session.messages[0].metadata.is_spilled());
+    }
+
+    // ENC-302 J1: a metadata-less success WITH a total field (even a
+    // non-integer one) stays BASE-engaged, hence spill-exempt.
+    #[test]
+    fn enc302_spill_metadata_less_non_integer_total_exempt() {
+        let squash = frg14_squash("append_blocks", "totalBlocks");
+        let content =
+            r#"{"status":"success","totalBlocks":"many","extra_padding":"0123456789"}"#.to_string();
+        let mut session = frg14_tool_session(&content);
+        let mut store = ContextStore::default();
+        let event = frg14_spill(&mut session, &mut store, Some(&squash));
+        assert!(event.is_none());
+        assert_eq!(session.messages[0].content, content);
+    }
+
+    #[test]
+    fn frg14_spill_none_spills_legacy_total() {
+        let content =
+            r#"{"status":"success","totalBlocks":3,"extra_padding":"0123456789"}"#.to_string();
+        let mut session = frg14_tool_session(&content);
+        let mut store = ContextStore::default();
+        let event = frg14_spill(&mut session, &mut store, None);
+        assert!(event.is_some());
+        assert!(session.messages[0].content.contains("context_ref"));
+        assert!(session.messages[0].metadata.is_spilled());
+    }
+
+    #[test]
+    fn frg14_spill_none_spills_custom_total() {
+        let content =
+            r#"{"status":"success","chunkCount":3,"extra_padding":"0123456789"}"#.to_string();
+        let mut session = frg14_tool_session(&content);
+        let mut store = ContextStore::default();
+        let event = frg14_spill(&mut session, &mut store, None);
+        assert!(event.is_some());
+        assert!(session.messages[0].content.contains("context_ref"));
+        assert!(session.messages[0].metadata.is_spilled());
+    }
+
+    // ENC-293: the metadata path — a flagged message is exempt even when its
+    // content is not a squash-claimed payload.
+    #[test]
+    fn frg14_spill_enclave_exempts_legacy_total() {
+        let squash = frg14_squash("append_blocks", "totalBlocks");
+        let content = r#"{"unrelated":"payload","extra_padding":"0123456789"}"#.to_string();
+        let mut flagged = MessageMeta::new();
+        flagged.mark_spilled();
+        let mut session = frg14_tool_session_meta(&content, flagged);
+        let mut store = ContextStore::default();
+        let event = frg14_spill(&mut session, &mut store, Some(&squash));
+        assert!(event.is_none());
+        assert_eq!(session.messages[0].content, content);
+    }
+
+    // ENC-293: with squash configured, an oversized non-semantic payload still
+    // spills (the exemption is exactly flagged-or-squash-claimed).
+    #[test]
+    fn frg14_spill_nonsemantic_spills_with_squash_configured() {
+        let squash = frg14_squash("append_blocks", "totalBlocks");
+        let content = r#"{"unrelated":"payload","extra_padding":"0123456789"}"#.to_string();
+        let mut session = frg14_tool_session(&content);
+        let mut store = ContextStore::default();
+        let event = frg14_spill(&mut session, &mut store, Some(&squash));
+        assert!(event.is_some());
+        assert!(session.messages[0].content.contains("context_ref"));
+        assert!(session.messages[0].metadata.is_spilled());
+    }
+
+    // ENC-293: a second spill pass over an already-spilled session is a no-op
+    // via the flag (previously via the `context_ref` content sniff).
+    #[test]
+    fn frg14_spill_second_pass_idempotent_via_flag() {
+        let content = r#"{"unrelated":"payload","extra_padding":"0123456789"}"#.to_string();
+        let mut session = frg14_tool_session(&content);
+        let mut store = ContextStore::default();
+        let first = frg14_spill(&mut session, &mut store, None);
+        assert!(first.is_some());
+        let spilled_content = session.messages[0].content.clone();
+        let second = frg14_spill(&mut session, &mut store, None);
+        assert!(second.is_none());
+        assert_eq!(session.messages[0].content, spilled_content);
     }
 }

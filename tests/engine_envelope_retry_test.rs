@@ -4,15 +4,14 @@
 #[path = "support/mod.rs"]
 mod support;
 
-use support::enclave_test_agent_config::enclave_test_agent_config;
-use std::sync::{Arc, Mutex};
+use agent_core::tool_call_format::ToolCallFormat;
+use support::enclave_test_agent_config::enclave_test_agent_config_for;
 
 use agent_core::action::AgentAction;
 use agent_core::engine::{AgentEngine, SessionIoParams};
-use agent_core::host::{AgentToolExecutor, AgentTransport, NoOpSummarizer};
-use agent_core::message::{AgentMessage, AgentRole, ToolCallRecord, ToolResultRecord};
+use agent_core::message::{AgentMessage, AgentRole, MessageMeta, ToolResultRecord};
 use agent_core::session::{AgentConfig, SessionCapabilities};
-use agent_core::turn_io::{FinishReason, ModelRequest, ModelResponse};
+use agent_core::turn_io::{FinishReason, ModelResponse};
 
 const MALFORMED_DSML: &str = r#"<|DSML|tool_calls><|DSML|invoke name="web_search"></|DSML|invoke>"#;
 
@@ -22,49 +21,9 @@ const VALID_DSML_WEB_SEARCH: &str = concat!(
     "</|DSML|invoke></|DSML|tool_calls>"
 );
 
-struct PanicTransport;
-impl AgentTransport for PanicTransport {
-    fn complete_model_turn(
-        &self,
-        _: ModelRequest,
-    ) -> Result<ModelResponse, agent_core::events::AgentError> {
-        panic!("transport unused")
-    }
-}
-
-struct RecordingExecutor {
-    pub results: Mutex<Vec<ToolCallRecord>>,
-}
-
-impl AgentToolExecutor for RecordingExecutor {
-    fn execute_tools(
-        &self,
-        calls: Vec<ToolCallRecord>,
-    ) -> Result<Vec<ToolResultRecord>, agent_core::events::AgentError> {
-        self.results.lock().unwrap().extend(calls.clone());
-        Ok(calls
-            .into_iter()
-            .map(|c| ToolResultRecord {
-                call_id: c.call_id,
-                result_json: r#"{"results":[{"title":"ok"}]}"#.into(),
-                truncated: false,
-                soft_failure: false,
-                activated_tool_names: Vec::new(),
-                result_metadata: None,
-            })
-            .collect())
-    }
-}
-
 fn io_large() -> SessionIoParams {
-    SessionIoParams {
-        provider: "openrouter".into(),
-        context_window_tokens: 200_000,
-        tool_catalog_json: "[]".into(),
-        tool_schema_registry_json: "[]".into(),
-        tools_schema_json: "[]".into(),
-        system_prompt: "sys".into(),
-    }
+    SessionIoParams::new("openrouter".into(), 200_000, "[]".into(), "sys".into())
+        .expect("valid test io params")
 }
 
 fn user_msg() -> AgentMessage {
@@ -72,16 +31,14 @@ fn user_msg() -> AgentMessage {
         id: "u1".into(),
         role: AgentRole::User,
         content: "hi".into(),
-        metadata: serde_json::Value::Null,
+        metadata: MessageMeta::new(),
     }
 }
 
-fn new_session(
-    eng: &AgentEngine<PanicTransport, RecordingExecutor, NoOpSummarizer>,
-) -> agent_core::engine::SessionHandle {
+fn new_session(eng: &AgentEngine, format: ToolCallFormat) -> agent_core::engine::SessionHandle {
     eng.create_session(
         vec![user_msg()],
-        enclave_test_agent_config(),
+        enclave_test_agent_config_for(format),
         SessionCapabilities {
             summarization_allowed: false,
             kv_fixed: false,
@@ -91,6 +48,7 @@ fn new_session(
         serde_json::Value::Null,
         io_large(),
     )
+    .expect("valid config creates session")
 }
 
 fn malformed_response() -> ModelResponse {
@@ -115,12 +73,7 @@ fn non_budget_tool_role_messages(
 ) -> Vec<&AgentMessage> {
     tool_role_messages(snapshot)
         .into_iter()
-        .filter(|m| {
-            !m.metadata
-                .get("agent_tool_budget")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-        })
+        .filter(|m| !m.metadata.agent_tool_budget())
         .collect()
 }
 
@@ -136,14 +89,8 @@ fn last_assistant_content(snapshot: &agent_core::engine::SessionTestSnapshot) ->
 
 #[test]
 fn e_01_malformed_dsml_retries_model() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(RecordingExecutor {
-            results: Mutex::new(Vec::new()),
-        }),
-        Arc::new(NoOpSummarizer),
-    );
-    let h = new_session(&eng);
+    let eng = AgentEngine::new();
+    let h = new_session(&eng, ToolCallFormat::Dsml);
     assert!(matches!(eng.next_action(&h), AgentAction::CallModel(_)));
     eng.submit_model_response(&h, malformed_response());
     let next = eng.next_action(&h);
@@ -164,21 +111,15 @@ fn e_01_malformed_dsml_retries_model() {
     assert!(
         tool_role_messages(&snapshot)
             .iter()
-            .all(|m| m.metadata.get("agent_tool_budget").is_none()),
+            .all(|m| !m.metadata.agent_tool_budget()),
         "E-01 skips budget injection until remaining <= 5 or tools disabled"
     );
 }
 
 #[test]
 fn e_02_envelope_failure_json_shape() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(RecordingExecutor {
-            results: Mutex::new(Vec::new()),
-        }),
-        Arc::new(NoOpSummarizer),
-    );
-    let h = new_session(&eng);
+    let eng = AgentEngine::new();
+    let h = new_session(&eng, ToolCallFormat::Dsml);
     let _ = eng.next_action(&h);
     eng.submit_model_response(&h, malformed_response());
     let snapshot = h.integration_test_snapshot();
@@ -195,14 +136,8 @@ fn e_02_envelope_failure_json_shape() {
 
 #[test]
 fn e_03_valid_leaked_dsml_executes_tool() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(RecordingExecutor {
-            results: Mutex::new(Vec::new()),
-        }),
-        Arc::new(NoOpSummarizer),
-    );
-    let h = new_session(&eng);
+    let eng = AgentEngine::new();
+    let h = new_session(&eng, ToolCallFormat::Dsml);
     let _ = eng.next_action(&h);
     eng.submit_model_response(
         &h,
@@ -229,14 +164,8 @@ fn e_03_valid_leaked_dsml_executes_tool() {
 
 #[test]
 fn e_04_persisted_assistant_strips_dsml() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(RecordingExecutor {
-            results: Mutex::new(Vec::new()),
-        }),
-        Arc::new(NoOpSummarizer),
-    );
-    let h = new_session(&eng);
+    let eng = AgentEngine::new();
+    let h = new_session(&eng, ToolCallFormat::Dsml);
     let _ = eng.next_action(&h);
     eng.submit_model_response(
         &h,
@@ -256,14 +185,8 @@ fn e_04_persisted_assistant_strips_dsml() {
 
 #[test]
 fn e_05_stop_plus_malformed_not_terminal() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(RecordingExecutor {
-            results: Mutex::new(Vec::new()),
-        }),
-        Arc::new(NoOpSummarizer),
-    );
-    let h = new_session(&eng);
+    let eng = AgentEngine::new();
+    let h = new_session(&eng, ToolCallFormat::Dsml);
     let _ = eng.next_action(&h);
     eng.submit_model_response(&h, malformed_response());
     let next = eng.next_action(&h);
@@ -276,14 +199,8 @@ fn e_05_stop_plus_malformed_not_terminal() {
 
 #[test]
 fn e_06_envelope_streak_disables_tools() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(RecordingExecutor {
-            results: Mutex::new(Vec::new()),
-        }),
-        Arc::new(NoOpSummarizer),
-    );
-    let h = new_session(&eng);
+    let eng = AgentEngine::new();
+    let h = new_session(&eng, ToolCallFormat::Dsml);
     for _ in 0..3 {
         let _ = eng.next_action(&h);
         eng.submit_model_response(&h, malformed_response());
@@ -304,14 +221,8 @@ fn e_06_envelope_streak_disables_tools() {
 
 #[test]
 fn e_07_success_resets_envelope_streak() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(RecordingExecutor {
-            results: Mutex::new(Vec::new()),
-        }),
-        Arc::new(NoOpSummarizer),
-    );
-    let h = new_session(&eng);
+    let eng = AgentEngine::new();
+    let h = new_session(&eng, ToolCallFormat::Dsml);
     for _ in 0..2 {
         let _ = eng.next_action(&h);
         eng.submit_model_response(&h, malformed_response());
@@ -353,14 +264,8 @@ fn e_07_success_resets_envelope_streak() {
 
 #[test]
 fn md_02_recovery_only_in_engine() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(RecordingExecutor {
-            results: Mutex::new(Vec::new()),
-        }),
-        Arc::new(NoOpSummarizer),
-    );
-    let h = new_session(&eng);
+    let eng = AgentEngine::new();
+    let h = new_session(&eng, ToolCallFormat::Dsml);
     let _ = eng.next_action(&h);
     eng.submit_model_response(&h, malformed_response());
     assert!(matches!(eng.next_action(&h), AgentAction::CallModel(_)));
@@ -380,28 +285,27 @@ const CL_TR_05_LEAKED_TOOL_CALL: &str = r#"<tool_call>{"name":"web_search"}</too
 
 #[test]
 fn cl_tr_05_engine_allow_false_nudges_then_fallback() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(RecordingExecutor {
-            results: Mutex::new(Vec::new()),
-        }),
-        Arc::new(NoOpSummarizer),
-    );
-    let h = eng.create_session(
-        vec![user_msg()],
-        AgentConfig {
-            max_model_requests_per_turn: 10,
-            ..AgentConfig::default()
-        },
-        SessionCapabilities {
-            summarization_allowed: false,
-            kv_fixed: false,
-            tool_result_budget_tokens: None,
-            ..Default::default()
-        },
-        serde_json::Value::Null,
-        io_large(),
-    );
+    let eng = AgentEngine::new();
+    let h = eng
+        .create_session(
+            vec![user_msg()],
+            AgentConfig {
+                max_model_requests_per_turn: 10,
+                // ENC-300: envelope session — the parse-failure streak that
+                // disables tools only builds when text is actually mined.
+                tool_call_format: ToolCallFormat::Dsml,
+                ..AgentConfig::default()
+            },
+            SessionCapabilities {
+                summarization_allowed: false,
+                kv_fixed: false,
+                tool_result_budget_tokens: None,
+                ..Default::default()
+            },
+            serde_json::Value::Null,
+            io_large(),
+        )
+        .expect("valid config creates session");
     for _ in 0..3 {
         let _ = eng.next_action(&h);
         eng.submit_model_response(&h, malformed_response());
@@ -436,13 +340,10 @@ fn cl_tr_05_engine_allow_false_nudges_then_fallback() {
         "CL-TR-05 stripped assistant content before nudge"
     );
     assert!(
-        snapshot.messages.iter().any(|m| {
-            m.role == AgentRole::Tool
-                && m.metadata
-                    .get("tools_blocked_nudge")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-        }),
+        snapshot
+            .messages
+            .iter()
+            .any(|m| { m.role == AgentRole::Tool && m.metadata.tools_blocked_nudge() }),
         "CL-TR-05 must insert tools_blocked nudge"
     );
 
@@ -480,28 +381,27 @@ fn cl_tr_05_engine_allow_false_nudges_then_fallback() {
 /// `tool_use_without_tool_calls` after pushing the user-facing fallback text.
 #[test]
 fn cl_tr_06_native_tools_blocked_fallback_finishes_with_tool_use_finish_reason() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(RecordingExecutor {
-            results: Mutex::new(Vec::new()),
-        }),
-        Arc::new(NoOpSummarizer),
-    );
-    let h = eng.create_session(
-        vec![user_msg()],
-        AgentConfig {
-            max_model_requests_per_turn: 10,
-            ..AgentConfig::default()
-        },
-        SessionCapabilities {
-            summarization_allowed: false,
-            kv_fixed: false,
-            tool_result_budget_tokens: None,
-            ..Default::default()
-        },
-        serde_json::Value::Null,
-        io_large(),
-    );
+    let eng = AgentEngine::new();
+    let h = eng
+        .create_session(
+            vec![user_msg()],
+            AgentConfig {
+                max_model_requests_per_turn: 10,
+                // ENC-300: envelope session — the parse-failure streak that
+                // disables tools only builds when text is actually mined.
+                tool_call_format: ToolCallFormat::Dsml,
+                ..AgentConfig::default()
+            },
+            SessionCapabilities {
+                summarization_allowed: false,
+                kv_fixed: false,
+                tool_result_budget_tokens: None,
+                ..Default::default()
+            },
+            serde_json::Value::Null,
+            io_large(),
+        )
+        .expect("valid config creates session");
     for _ in 0..3 {
         let _ = eng.next_action(&h);
         eng.submit_model_response(&h, malformed_response());
@@ -549,14 +449,8 @@ const APPEND_BLOCKS_LEAK: &str = r#"<tool_call>{"name":"append_blocks","argument
 
 #[test]
 fn cl_e_01_engine_executes_recovered_append_blocks() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(RecordingExecutor {
-            results: Mutex::new(Vec::new()),
-        }),
-        Arc::new(NoOpSummarizer),
-    );
-    let h = new_session(&eng);
+    let eng = AgentEngine::new();
+    let h = new_session(&eng, ToolCallFormat::XmlToolCall);
     let _ = eng.next_action(&h);
     eng.submit_model_response(
         &h,
@@ -582,16 +476,13 @@ fn cl_e_01_engine_executes_recovered_append_blocks() {
     );
 }
 
+/// ENC-300 D4 re-pin (with CL-MD-01 below): native-wins holds ONLY under
+/// Structured. The leaked DSML text is never mined, so the native call
+/// executes and the engine behaves as if the text were plain prose.
 #[test]
 fn cl_e_02_native_only_when_native_and_leak_present() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(RecordingExecutor {
-            results: Mutex::new(Vec::new()),
-        }),
-        Arc::new(NoOpSummarizer),
-    );
-    let h = new_session(&eng);
+    let eng = AgentEngine::new();
+    let h = new_session(&eng, ToolCallFormat::Structured);
     let _ = eng.next_action(&h);
     eng.submit_model_response(
         &h,
@@ -617,14 +508,8 @@ fn cl_e_02_native_only_when_native_and_leak_present() {
 
 #[test]
 fn cl_e_03_malformed_dsml_retries_model() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(RecordingExecutor {
-            results: Mutex::new(Vec::new()),
-        }),
-        Arc::new(NoOpSummarizer),
-    );
-    let h = new_session(&eng);
+    let eng = AgentEngine::new();
+    let h = new_session(&eng, ToolCallFormat::Dsml);
     let _ = eng.next_action(&h);
     eng.submit_model_response(&h, malformed_response());
     let next = eng.next_action(&h);
@@ -645,16 +530,48 @@ fn cl_e_03_malformed_dsml_retries_model() {
     );
 }
 
+/// ENC-300 D4 acceptance: a Structured session ignores DSML text — the
+/// native call executes and the body text persists intact (never mined,
+/// never truncated).
+#[test]
+fn structured_dsml_text_executes_native_with_text_intact() {
+    let eng = AgentEngine::new();
+    let h = new_session(&eng, ToolCallFormat::Structured);
+    let text = format!("Working on it.{VALID_DSML_WEB_SEARCH}");
+    let _ = eng.next_action(&h);
+    eng.submit_model_response(
+        &h,
+        ModelResponse {
+            assistant_text: Some(text.clone()),
+            tool_calls: vec![agent_core::turn_io::RawToolCall {
+                id: Some("call_native_1".into()),
+                name: "web_search".into(),
+                arguments_json: r#"{"query":"kotlin"}"#.into(),
+            }],
+            finish_reason: FinishReason::ToolUse,
+            provider_reasoning_content: None,
+        },
+    );
+    match eng.next_action(&h) {
+        AgentAction::ExecuteTools(calls) => {
+            assert_eq!(calls.len(), 1, "native call count");
+            assert_eq!(calls[0].name, "web_search", "native call name");
+            assert_eq!(calls[0].call_id, "call_native_1", "native call id");
+        }
+        other => panic!("expected ExecuteTools, got {other:?}"),
+    }
+    let snapshot = h.integration_test_snapshot();
+    assert_eq!(
+        last_assistant_content(&snapshot),
+        text,
+        "Structured body text persists intact"
+    );
+}
+
 #[test]
 fn cl_e_04_preamble_preserved_marker_stripped() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(RecordingExecutor {
-            results: Mutex::new(Vec::new()),
-        }),
-        Arc::new(NoOpSummarizer),
-    );
-    let h = new_session(&eng);
+    let eng = AgentEngine::new();
+    let h = new_session(&eng, ToolCallFormat::XmlToolCall);
     let _ = eng.next_action(&h);
     eng.submit_model_response(
         &h,
@@ -677,16 +594,13 @@ fn cl_e_04_preamble_preserved_marker_stripped() {
     );
 }
 
+/// ENC-300 D4 re-pin (with CL-E-02 above): native-wins holds ONLY under
+/// Structured. See also `cl_tr_02_envelope_dsml_text_wins_over_native` for
+/// the envelope-mode reverse precedence.
 #[test]
 fn cl_md_01_native_only_execution() {
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(RecordingExecutor {
-            results: Mutex::new(Vec::new()),
-        }),
-        Arc::new(NoOpSummarizer),
-    );
-    let h = new_session(&eng);
+    let eng = AgentEngine::new();
+    let h = new_session(&eng, ToolCallFormat::Structured);
     let _ = eng.next_action(&h);
     eng.submit_model_response(
         &h,

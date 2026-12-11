@@ -1,26 +1,14 @@
-use std::sync::Arc;
-
 #[path = "support/mod.rs"]
 mod support;
 
-use support::enclave_test_agent_config::enclave_test_agent_config;
 use agent_core::action::AgentAction;
 use agent_core::engine::{AgentEngine, SessionIoParams};
-use agent_core::events::AgentError;
-use agent_core::host::{AgentToolExecutor, AgentTransport, NoOpSummarizer};
-use agent_core::message::{AgentMessage, AgentRole, ToolCallRecord, ToolResultRecord};
+use agent_core::message::{AgentMessage, AgentRole, MessageMeta, ToolResultRecord};
 use agent_core::policy::ContextPolicyTier;
 use agent_core::session::{AgentConfig, SessionCapabilities};
+use agent_core::tool_name::ToolName;
 use agent_core::turn_io::{FinishReason, ModelRequest, ModelResponse, RawToolCall};
-
-const CATALOG_JSON: &str = r#"[
-  {"name":"tool_discovery_tool","aliases":[],"reproducible":true,"schema_hint":{"required_fields":[{"name":"capability","ty":"string","description":"capability"}],"defaults":{}}},
-  {"name":"web_search","aliases":["websearch"],"reproducible":true,"schema_hint":{"required_fields":[{"name":"query","ty":"string","description":"query"}],"defaults":{}}},
-  {"name":"web_extract","aliases":["web_fetch"],"reproducible":true,"schema_hint":{"required_fields":[{"name":"urls","ty":"array","description":"urls"}],"defaults":{}}},
-  {"name":"search_chat_history","aliases":[],"reproducible":true,"schema_hint":null},
-  {"name":"append_blocks","aliases":[],"reproducible":false,"schema_hint":{"required_fields":[{"name":"artifactId","ty":"string","description":"id"},{"name":"blocks","ty":"array","description":"blocks"}],"defaults":{"isComplete":false}}},
-  {"name":"search_current_artifact","aliases":[],"reproducible":true,"schema_hint":null}
-]"#;
+use support::enclave_test_agent_config::enclave_test_agent_config;
 
 const ACTIVE_SCHEMA_JSON: &str = r#"[
   {"name":"tool_discovery_tool","parameters":{}},
@@ -28,37 +16,8 @@ const ACTIVE_SCHEMA_JSON: &str = r#"[
   {"name":"web_extract","parameters":{}}
 ]"#;
 
-const REGISTRY_JSON: &str = r#"[
-  {"name":"tool_discovery_tool","parameters":{}},
-  {"name":"web_search","parameters":{}},
-  {"name":"web_extract","parameters":{}},
-  {"name":"search_chat_history","parameters":{}},
-  {"name":"append_blocks","parameters":{"properties":{"artifactId":{"type":"string"}}}},
-  {"name":"search_current_artifact","parameters":{}}
-]"#;
-
-struct PanicTransport;
-
-impl AgentTransport for PanicTransport {
-    fn complete_model_turn(&self, _: ModelRequest) -> Result<ModelResponse, AgentError> {
-        panic!("transport is not used by engine-driven red tests");
-    }
-}
-
-struct PanicExecutor;
-
-impl AgentToolExecutor for PanicExecutor {
-    fn execute_tools(&self, _: Vec<ToolCallRecord>) -> Result<Vec<ToolResultRecord>, AgentError> {
-        panic!("executor is not used by engine-driven red tests");
-    }
-}
-
-fn engine() -> AgentEngine<PanicTransport, PanicExecutor, NoOpSummarizer> {
-    AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(PanicExecutor),
-        Arc::new(NoOpSummarizer),
-    )
+fn engine() -> AgentEngine {
+    AgentEngine::new()
 }
 
 fn config(enable_deferral: bool) -> AgentConfig {
@@ -76,8 +35,8 @@ fn capabilities() -> SessionCapabilities {
     }
 }
 
-fn create_session<E: AgentToolExecutor + 'static>(
-    eng: &AgentEngine<PanicTransport, E, NoOpSummarizer>,
+fn create_session(
+    eng: &AgentEngine,
     cfg: AgentConfig,
     tools_schema_json: &str,
 ) -> agent_core::SessionHandle {
@@ -86,26 +45,23 @@ fn create_session<E: AgentToolExecutor + 'static>(
             id: "u1".into(),
             role: AgentRole::User,
             content: "write".into(),
-            metadata: serde_json::Value::Null,
+            metadata: MessageMeta::new(),
         }],
         cfg,
         capabilities(),
         serde_json::Value::Null,
-        SessionIoParams {
-            provider: "anthropic".into(),
-            context_window_tokens: 200_000,
-            tool_catalog_json: CATALOG_JSON.into(),
-            tool_schema_registry_json: REGISTRY_JSON.into(),
-            tools_schema_json: tools_schema_json.into(),
-            system_prompt: "sys".into(),
-        },
+        SessionIoParams::new(
+            "anthropic".into(),
+            200_000,
+            tools_schema_json.into(),
+            "sys".into(),
+        )
+        .expect("valid test io params"),
     )
+    .expect("valid config creates session")
 }
 
-fn model_request<E: AgentToolExecutor + 'static>(
-    eng: &AgentEngine<PanicTransport, E, NoOpSummarizer>,
-    handle: &agent_core::SessionHandle,
-) -> ModelRequest {
+fn model_request(eng: &AgentEngine, handle: &agent_core::SessionHandle) -> ModelRequest {
     match eng.next_action(handle) {
         AgentAction::CallModel(request) => request,
         other => panic!("expected CallModel, got {other:?}"),
@@ -136,7 +92,7 @@ fn tool_result(call_id: &str, activated_tool_names: Vec<&str>) -> ToolResultReco
         soft_failure: false,
         activated_tool_names: activated_tool_names
             .into_iter()
-            .map(str::to_string)
+            .map(|name| ToolName::new(name).expect("test tool name must be valid"))
             .collect(),
         result_metadata: None,
     }
@@ -158,12 +114,8 @@ fn ltd_08_rust_model_requests_keep_active_schemas_separate_from_catalog_and_regi
         .iter()
         .map(|tool| tool.name.as_str())
         .collect();
-    let stored_registry = eng
-        .read_context_reference(&handle, index.full_schema_ref.clone())
-        .expect("full schema registry reference must be readable");
-
     assert_eq!(
-        tool_names(&request.tools_schema_json),
+        tool_names(&request.tools_schema_json()),
         vec!["tool_discovery_tool", "web_search", "web_extract"]
     );
     // Discovery is real: advertised_tools lists only the active/callable subset, never the
@@ -173,9 +125,14 @@ fn ltd_08_rust_model_requests_keep_active_schemas_separate_from_catalog_and_regi
         advertised,
         vec!["tool_discovery_tool", "web_search", "web_extract"]
     );
-    // The full registry is still stashed behind full_schema_ref so a disclosed tool's
-    // schema can be retrieved after activation.
-    assert!(stored_registry.contains("\"append_blocks\""));
+    // ENC-296: no schema text is stashed anymore (host owns the registry;
+    // full schemas are wired provider-side), so there is nothing to read
+    // back — the store holds no schema text at all.
+    assert!(
+        eng.search_context_references(&handle, "append_blocks".into(), 5)
+            .is_empty(),
+        "no schema text may be stashed in the ContextStore"
+    );
 }
 
 #[test]
@@ -218,13 +175,51 @@ fn ltd_09_rust_merges_activated_tool_names_in_first_seen_order() {
 
     let next_request = model_request(&eng, &handle);
     assert_eq!(
-        tool_names(&next_request.tools_schema_json),
+        tool_names(&next_request.tools_schema_json()),
         vec![
             "tool_discovery_tool",
             "web_search",
             "append_blocks",
             "search_current_artifact",
         ]
+    );
+    // ENC-296: the activated tools are not in the active channel (the
+    // registry is deleted), so they render as name stubs for the host to
+    // fill provider-side — while initially active tools keep full entries.
+    let rendered: serde_json::Value = serde_json::from_str(&next_request.tools_schema_json())
+        .expect("tools_schema_json must parse");
+    let entries = rendered.as_array().expect("must be an array");
+    assert_eq!(entries[0]["parameters"], serde_json::json!({}));
+    assert_eq!(entries[1]["parameters"], serde_json::json!({}));
+    assert_eq!(entries[2], serde_json::json!({"name": "append_blocks"}));
+    assert_eq!(
+        entries[3],
+        serde_json::json!({"name": "search_current_artifact"})
+    );
+}
+
+// ENC-296 focused regression: a tool activated mid-session that is NOT in
+// the active channel renders as a name stub (never from a registry — the
+// channel is deleted); a tool that IS in the active channel renders its
+// full active entry.
+#[test]
+fn enc_296_activated_tool_renders_active_entry_or_name_stub() {
+    use agent_core::tool_schema::ToolSchemaSet;
+
+    let set =
+        ToolSchemaSet::parse(r#"[{"name":"web_search","description":"Search","parameters":{}}]"#)
+            .expect("valid channel");
+    let rendered = set.render_active_schemas(&[
+        agent_core::tool_name::ToolName::new("web_search").expect("valid test name"),
+        agent_core::tool_name::ToolName::new("brand_new_tool").expect("valid test name"),
+    ]);
+    let json = serde_json::to_value(&rendered).expect("entries serialize");
+    assert_eq!(
+        json,
+        serde_json::json!([
+            {"name": "web_search", "description": "Search", "parameters": {}},
+            {"name": "brand_new_tool"},
+        ])
     );
 }
 
@@ -257,14 +252,7 @@ fn ltd_10_direct_call_to_deferred_tool_fails_closed_before_disclosure() {
         .messages
         .iter()
         .rev()
-        .find(|message| {
-            message.role == AgentRole::Tool
-                && !message
-                    .metadata
-                    .get("agent_tool_budget")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-        })
+        .find(|message| message.role == AgentRole::Tool && !message.metadata.agent_tool_budget())
         .expect("deferred tool rejection must be stored as a tool message");
     let payload: serde_json::Value =
         serde_json::from_str(&rejection.content).expect("rejection payload must be JSON");

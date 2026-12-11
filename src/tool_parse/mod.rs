@@ -1,10 +1,25 @@
 //! Public Rust entry point for canonical tool-call parsing.
+//!
+//! Dependency direction (ENC-291): this module delegates to
+//! [`crate::canonicalize`]; the shared primitives live in the leaf modules
+//! [`crate::json_repair`] and [`crate::schema_coerce`] (re-exported below
+//! under their historic paths for compatibility), so the
+//! `canonicalize` <-> `tool_parse` import is one-way
+//! (`tool_parse` -> `canonicalize`).
 
 pub mod envelope;
 pub mod envelope_error;
-pub mod json_repair;
+/// Historic path; the implementation lives in [`crate::json_repair`].
+pub mod json_repair {
+    pub use crate::json_repair::{repair_json, repair_json_value_inplace, JsonRepairError};
+}
 pub mod result;
-pub mod schema_coerce;
+/// Historic path; the implementation lives in [`crate::schema_coerce`].
+pub mod schema_coerce {
+    pub use crate::schema_coerce::{
+        coerce_to_schema, extract_array_from_string, try_parse_string_as_value,
+    };
+}
 
 pub use envelope_error::envelope_failure_json;
 
@@ -13,24 +28,55 @@ use crate::canonicalize::{
     CanonicalizeToolCallOutcome, ToolCallCanonicalizeMode,
 };
 use crate::catalog::{ToolCatalog, ToolSchemaHint};
+use crate::tool_call_format::ToolCallFormat;
+use crate::tool_name::ToolName;
 use crate::tool_semantics::ToolSemanticsConfig;
 use crate::tool_stream_gate::normalize_spaced_dsml;
 use crate::turn_io::RawToolCall;
 pub use envelope::{EnvelopeError, EnvelopeFormat, ExtractedEnvelope};
 pub use json_repair::{repair_json, JsonRepairError};
-use regex::Regex;
+use once_cell::sync::Lazy;
+use regex::{Captures, Match, Regex};
 pub use result::{ToolParseBatch, ToolParseFailure, ToolParseFailureReason, ToolParseField};
 pub use schema_coerce::coerce_to_schema;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::ops::Range;
+
+/// Internal port (ENC-300 D3): one parser per envelope shape — a plain
+/// function table over the existing `extract_*` functions. The host-declared
+/// format selects the parser; there is no cross-format sniffing. Extraction
+/// errors when the shape's markers are absent or malformed (loud, no
+/// fallback to another shape).
+pub type EnvelopeFn = fn(&str) -> Result<Vec<ExtractedEnvelope>, EnvelopeError>;
+
+/// Resolve the host-declared format to its envelope parser.
+/// `None` for [`ToolCallFormat::Structured`]: structured sessions never mine
+/// body text.
+pub fn parser_for(format: ToolCallFormat) -> Option<EnvelopeFn> {
+    match format {
+        ToolCallFormat::Structured => None,
+        ToolCallFormat::Dsml => Some(extract_dsml),
+        ToolCallFormat::BracketArray => Some(extract_bracket_array),
+        ToolCallFormat::XmlToolCall => Some(extract_xml_tool_call),
+        ToolCallFormat::Cdata => Some(extract_cdata),
+        ToolCallFormat::CallBrace => Some(extract_call_brace),
+        ToolCallFormat::RawJson => Some(extract_raw_json),
+    }
+}
 
 pub fn parse_tool_calls_with_semantics(
+    format: ToolCallFormat,
     raw: &str,
     catalog: &ToolCatalog,
     semantics: &ToolSemanticsConfig,
 ) -> ToolParseBatch {
-    let normalized = normalize_model_text(raw);
-    match extract_envelopes(&normalized) {
+    let Some(parser) = parser_for(format) else {
+        // Structured: body text is never mined for tool calls.
+        return ToolParseBatch::empty(raw);
+    };
+    let normalized = normalize_model_text(raw, format);
+    match parser(&normalized) {
         Ok(extracted) if extracted.is_empty() => ToolParseBatch::empty(raw),
         Ok(extracted) => build_batch_with_semantics(raw, extracted, catalog, semantics),
         Err(error) => ToolParseBatch {
@@ -90,18 +136,38 @@ pub fn coerce_provider_arguments_with_semantics(
     }
 }
 
-/// True iff `system_prompt` contains a local-tool marker AND names a catalog tool.
-pub fn has_local_tool_contract(system_prompt: &str, catalog: &ToolCatalog) -> bool {
-    let has_marker = [
-        "<tool_call",
-        "{\"name\"",
-        "<![CDATA[<tool",
-        "DSML",
-        "invoke name=",
-    ]
-    .iter()
-    .any(|marker| system_prompt.contains(marker));
-    has_marker && catalog.all().iter().any(|tool| system_prompt.contains(&tool.name))
+/// True iff `system_prompt` contains the DECLARED format's marker AND names a
+/// catalog tool (ENC-300 D3). [`ToolCallFormat::Structured`] is always false:
+/// structured sessions have no text markers to contract on.
+pub fn has_local_tool_contract(
+    format: ToolCallFormat,
+    system_prompt: &str,
+    catalog: &ToolCatalog,
+) -> bool {
+    // ENC-300 m3: tight markers — bare `"name"` / `call:` prose must not
+    // count as a contract. RawJson needs the opening brace; CallBrace needs
+    // the full `call: name {` head.
+    static CALL_BRACE_CONTRACT: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(?is)\bcall\s*:\s*[a-zA-Z_][a-zA-Z0-9_]*\s*\{").unwrap());
+    static RAW_JSON_CONTRACT: Lazy<Regex> = Lazy::new(|| Regex::new(r#"\{\s*"name""#).unwrap());
+    // The gate's strong markers match case-insensitively ((?is) throughout),
+    // so the contract scan folds case too: an upper-case marker variant in
+    // the prompt ([tool_calls], <TOOL_CALL) establishes the same contract.
+    let prompt_folded = system_prompt.to_lowercase();
+    let marker_present = match format {
+        ToolCallFormat::Structured => return false,
+        ToolCallFormat::Dsml => prompt_folded.contains("dsml"),
+        ToolCallFormat::BracketArray => prompt_folded.contains("[tool_calls]"),
+        ToolCallFormat::XmlToolCall => prompt_folded.contains("<tool_call"),
+        ToolCallFormat::Cdata => prompt_folded.contains("<![cdata[<tool"),
+        ToolCallFormat::CallBrace => CALL_BRACE_CONTRACT.is_match(system_prompt),
+        ToolCallFormat::RawJson => RAW_JSON_CONTRACT.is_match(system_prompt),
+    };
+    marker_present
+        && catalog
+            .all()
+            .iter()
+            .any(|tool| system_prompt.contains(tool.name.as_str()))
 }
 
 fn build_batch_with_semantics(
@@ -145,8 +211,14 @@ fn parse_extracted_envelope_with_semantics(
     catalog: &ToolCatalog,
     semantics: &ToolSemanticsConfig,
 ) -> Result<ToolParseField, ToolParseFailureReason> {
-    let canonical_name = catalog
-        .resolve(&envelope.tool_name)
+    // Raw envelope text enters the canonical identity space here. The
+    // envelope name is model-emitted text (extraction captures it as
+    // written), so it takes the model-output constructor — the same
+    // prefix-strip + snake repair intake applies to structured call
+    // names — not the fold-only boundary constructor.
+    let canonical_name = ToolName::from_model_output(&envelope.tool_name)
+        .ok()
+        .and_then(|name| catalog.resolve(&name))
         .map(|spec| spec.name.clone())
         .ok_or_else(|| ToolParseFailureReason::UnknownTool {
             name: envelope.tool_name.clone(),
@@ -168,14 +240,14 @@ fn parse_extracted_envelope_with_semantics(
         semantics,
         ToolCallCanonicalizeMode::ProviderIngress,
     )
-    .map_err(|error| map_canonicalize_error(&canonical_name, &error.to_string()))?;
+    .map_err(|error| map_canonicalize_error(canonical_name.as_str(), &error.to_string()))?;
 
     repairs.extend(canonicalized.repairs);
     validate_unknown_and_duplicate(&canonical_name, &canonicalized.value, catalog)?;
     validate_required(&canonical_name, &canonicalized.value, catalog, semantics)?;
 
     Ok(ToolParseField {
-        tool_name: canonical_name,
+        tool_name: canonical_name.as_str().to_string(),
         arguments_json: canonicalized.arguments_json,
         repaired: canonicalized.repaired || !repairs.is_empty(),
         repairs,
@@ -183,7 +255,7 @@ fn parse_extracted_envelope_with_semantics(
 }
 
 fn validate_unknown_and_duplicate(
-    tool: &str,
+    tool: &ToolName,
     value: &Value,
     catalog: &ToolCatalog,
 ) -> Result<(), ToolParseFailureReason> {
@@ -215,7 +287,7 @@ fn validate_unknown_and_duplicate(
 }
 
 fn validate_required(
-    tool: &str,
+    tool: &ToolName,
     value: &Value,
     catalog: &ToolCatalog,
     semantics: &ToolSemanticsConfig,
@@ -225,11 +297,14 @@ fn validate_required(
     };
     for required in required_parameters(tool, catalog) {
         let missing = if semantics.artifact.as_ref().is_some_and(|artifact| {
-            artifact.append_tool_name == tool && required == artifact.append_blocks_field
+            artifact.append_tool_name == *tool && required == artifact.append_blocks_field
         }) {
             object.get(&required).is_none()
         } else {
-            object.get(&required).is_none_or(is_missing_value)
+            match object.get(&required) {
+                None => true,
+                Some(value) => is_missing_value(value),
+            }
         };
         if missing {
             return Err(ToolParseFailureReason::MissingRequiredParameter {
@@ -250,7 +325,7 @@ fn is_missing_value(value: &Value) -> bool {
     }
 }
 
-fn allowed_parameters(tool: &str, catalog: &ToolCatalog) -> HashSet<String> {
+fn allowed_parameters(tool: &ToolName, catalog: &ToolCatalog) -> HashSet<String> {
     let Some(spec) = catalog.resolve(tool) else {
         return HashSet::new();
     };
@@ -260,7 +335,7 @@ fn allowed_parameters(tool: &str, catalog: &ToolCatalog) -> HashSet<String> {
         .unwrap_or_default()
 }
 
-fn required_parameters(tool: &str, catalog: &ToolCatalog) -> Vec<String> {
+fn required_parameters(tool: &ToolName, catalog: &ToolCatalog) -> Vec<String> {
     let Some(spec) = catalog.resolve(tool) else {
         return Vec::new();
     };
@@ -298,79 +373,57 @@ fn map_canonicalize_error(tool: &str, detail: &str) -> ToolParseFailureReason {
     }
 }
 
-fn extract_envelopes(raw: &str) -> Result<Vec<ExtractedEnvelope>, EnvelopeError> {
-    if raw.contains("[TOOL_CALLS]") {
-        return extract_mistral(raw);
-    }
-    if raw.contains("DSML") {
-        return extract_dsml(raw);
-    }
-    if raw.contains("<tool_call") {
-        return extract_tool_call(raw);
-    }
-    if raw.contains("<![CDATA[<tool") {
-        return extract_cdata(raw);
-    }
-    if Regex::new(r"(?is)\bcall\s*:\s*[a-zA-Z_][a-zA-Z0-9_]*\s*\{")
-        .unwrap()
-        .is_match(raw)
-    {
-        return extract_litert_call(raw);
-    }
-    if raw.contains("\"name\"") || raw.contains("'name'") || raw.contains("\u{201C}name\u{201D}") {
-        return extract_raw_json(raw);
-    }
-    Ok(Vec::new())
-}
-
-fn extract_litert_call(raw: &str) -> Result<Vec<ExtractedEnvelope>, EnvelopeError> {
+fn extract_call_brace(raw: &str) -> Result<Vec<ExtractedEnvelope>, EnvelopeError> {
     let call = Regex::new(r"(?is)\bcall\s*:\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\{").unwrap();
     let captures = call
         .captures(raw)
-        .ok_or_else(|| malformed(Some(EnvelopeFormat::LiteRtCall), "missing call envelope"))?;
+        .ok_or_else(|| malformed(Some(EnvelopeFormat::CallBrace), "missing call envelope"))?;
     let full = captures.get(0).unwrap();
     let arguments_start = full.end() - 1;
     let arguments_end = matching_delimiter(raw, arguments_start, '{', '}');
 
-    let (arguments_raw, visible_suffix, repair_hints) =
-        if let Some(end) = arguments_end {
-            let args = normalize_litert_arguments(&raw[arguments_start..=end]);
-            let suffix = raw[end + 1..].trim_start().to_string();
-            (args, suffix, vec!["converted call: tool syntax to canonical envelope".to_string()])
-        } else {
-            // No closing brace found. Recover only when this envelope runs to
-            // end of text (EOS truncation) AND there is actual argument content
-            // after the opening brace. If there is a second call: opener after
-            // this one, or the brace is the last non-whitespace character, keep
-            // hard-failure semantics.
-            let after_open = full.end();
-            let has_later_envelope = call.find_at(raw, after_open).is_some();
-            let has_argument_content = raw[after_open..].trim().len() > 0;
-            if has_later_envelope || !has_argument_content {
-                return Err(malformed(
-                    Some(EnvelopeFormat::LiteRtCall),
-                    "unclosed call envelope",
-                ));
-            }
-            let args = normalize_litert_arguments(&raw[arguments_start..]);
-            let hints = vec![
-                "converted call: tool syntax to canonical envelope".to_string(),
-                "recovered unclosed call envelope truncated at end of output".to_string(),
-            ];
-            (args, String::new(), hints)
-        };
+    let (arguments_raw, visible_suffix, repair_hints) = if let Some(end) = arguments_end {
+        let args = normalize_call_brace_arguments(&raw[arguments_start..=end]);
+        let suffix = raw[end + 1..].trim_start().to_string();
+        (
+            args,
+            suffix,
+            vec!["converted call: tool syntax to canonical envelope".to_string()],
+        )
+    } else {
+        // No closing brace found. Recover only when this envelope runs to
+        // end of text (EOS truncation) AND there is actual argument content
+        // after the opening brace. If there is a second call: opener after
+        // this one, or the brace is the last non-whitespace character, keep
+        // hard-failure semantics.
+        let after_open = full.end();
+        let has_later_envelope = call.find_at(raw, after_open).is_some();
+        let has_argument_content = !raw[after_open..].trim().is_empty();
+        if has_later_envelope || !has_argument_content {
+            return Err(malformed(
+                Some(EnvelopeFormat::CallBrace),
+                "unclosed call envelope",
+            ));
+        }
+        let args = normalize_call_brace_arguments(&raw[arguments_start..]);
+        let hints = vec![
+            "converted call: tool syntax to canonical envelope".to_string(),
+            "recovered unclosed call envelope truncated at end of output".to_string(),
+        ];
+        (args, String::new(), hints)
+    };
 
     Ok(vec![ExtractedEnvelope {
         tool_name: captures.get(1).unwrap().as_str().trim().to_string(),
         arguments_raw,
         visible_prefix: raw[..full.start()].trim_end().to_string(),
         visible_suffix,
-        format: EnvelopeFormat::LiteRtCall,
+        format: EnvelopeFormat::CallBrace,
         repair_hints,
     }])
 }
 
-fn normalize_litert_arguments(raw: &str) -> String {
+fn normalize_call_brace_arguments(raw: &str) -> String {
     let sentinel_normalized = raw.replace("<|\"|>", "\"");
     let mut normalized = String::with_capacity(sentinel_normalized.len());
     let mut in_string = false;
@@ -401,177 +454,311 @@ fn normalize_litert_arguments(raw: &str) -> String {
     normalized
 }
 
-fn extract_mistral(raw: &str) -> Result<Vec<ExtractedEnvelope>, EnvelopeError> {
+fn extract_bracket_array(raw: &str) -> Result<Vec<ExtractedEnvelope>, EnvelopeError> {
     let sentinel = "[TOOL_CALLS]";
-    let start = raw.find(sentinel).unwrap_or_default();
+    // ENC-300 m2: an absent sentinel is a loud absent-marker error like the
+    // other parsers — never a silent parse-from-zero.
+    let Some(start) = raw.find(sentinel) else {
+        return Err(malformed(
+            Some(EnvelopeFormat::BracketArray),
+            "missing BracketArray sentinel",
+        ));
+    };
     let after = start + sentinel.len();
     let Some(array_start_rel) = raw[after..].find('[') else {
         return Err(malformed(
-            Some(EnvelopeFormat::Mistral),
-            "missing Mistral array",
+            Some(EnvelopeFormat::BracketArray),
+            "missing BracketArray array",
         ));
     };
     let array_start = after + array_start_rel;
     let Some(array_end) = matching_delimiter(raw, array_start, '[', ']') else {
         return Err(malformed(
-            Some(EnvelopeFormat::Mistral),
-            "unclosed Mistral array",
+            Some(EnvelopeFormat::BracketArray),
+            "unclosed BracketArray array",
         ));
     };
     let payload = &raw[array_start..=array_end];
     let values = repair_json(payload)
         .ok()
         .and_then(|value| value.as_array().cloned())
-        .ok_or_else(|| malformed(Some(EnvelopeFormat::Mistral), "invalid Mistral array"))?;
+        .ok_or_else(|| {
+            malformed(
+                Some(EnvelopeFormat::BracketArray),
+                "invalid BracketArray array",
+            )
+        })?;
     calls_from_values(
         values,
-        EnvelopeFormat::Mistral,
+        EnvelopeFormat::BracketArray,
         raw[..start].trim().to_string(),
         raw[array_end + 1..].to_string(),
         Vec::new(),
     )
 }
 
-fn extract_dsml(raw: &str) -> Result<Vec<ExtractedEnvelope>, EnvelopeError> {
-    let block_open = Regex::new(r#"(?is)<\s*\|*\s*DSML\s*\|*\s*tool_calls\s*>"#).unwrap();
-    let block_close = Regex::new(r#"(?is)</\s*\|*\s*DSML\s*\|*\s*tool_calls\s*>"#).unwrap();
-    let invoke_open =
-        Regex::new(r#"(?is)<\s*\|*\s*DSML\s*\|*\s*invoke\s+name\s*=\s*"([^"]+)"\s*>"#).unwrap();
-    let invoke_close = Regex::new(r#"(?is)</\s*\|*\s*DSML\s*\|*\s*invoke\s*>"#).unwrap();
-    let parameter_open =
-        Regex::new(r#"(?is)<\s*\|*\s*DSML\s*\|*\s*parameter\s+name\s*=\s*"([^"]+)"(?:\s+string\s*=\s*"([^"]*)")?\s*>"#)
-            .unwrap();
-    let parameter_close = Regex::new(r#"(?is)</\s*\|*\s*DSML\s*\|*\s*parameter\s*>"#).unwrap();
+/// Compiled matchers for the DSML envelope shape, compiled once for the
+/// process and shared by every extraction.
+struct DsmlPatterns {
+    block_open: Regex,
+    block_close: Regex,
+    invoke_open: Regex,
+    invoke_close: Regex,
+    parameter_open: Regex,
+    parameter_close: Regex,
+}
 
-    let starts: Vec<_> = block_open.find_iter(raw).collect();
+impl DsmlPatterns {
+    fn compile() -> DsmlPatterns {
+        DsmlPatterns {
+            block_open: Regex::new(r#"(?is)<\s*\|*\s*DSML\s*\|*\s*tool_calls\s*>"#).unwrap(),
+            block_close: Regex::new(r#"(?is)</\s*\|*\s*DSML\s*\|*\s*tool_calls\s*>"#).unwrap(),
+            invoke_open: Regex::new(
+                r#"(?is)<\s*\|*\s*DSML\s*\|*\s*invoke\s+name\s*=\s*"([^"]+)"\s*>"#,
+            )
+            .unwrap(),
+            invoke_close: Regex::new(r#"(?is)</\s*\|*\s*DSML\s*\|*\s*invoke\s*>"#).unwrap(),
+            parameter_open: Regex::new(
+                r#"(?is)<\s*\|*\s*DSML\s*\|*\s*parameter\s+name\s*=\s*"([^"]+)"(?:\s+string\s*=\s*"([^"]*)")?\s*>"#,
+            )
+            .unwrap(),
+            parameter_close: Regex::new(r#"(?is)</\s*\|*\s*DSML\s*\|*\s*parameter\s*>"#).unwrap(),
+        }
+    }
+}
+
+static DSML_PATTERNS: Lazy<DsmlPatterns> = Lazy::new(DsmlPatterns::compile);
+
+fn extract_dsml(raw: &str) -> Result<Vec<ExtractedEnvelope>, EnvelopeError> {
+    let starts: Vec<_> = DSML_PATTERNS.block_open.find_iter(raw).collect();
     if starts.is_empty() {
         return Err(malformed(Some(EnvelopeFormat::Dsml), "missing DSML block"));
     }
-
     let mut envelopes = Vec::new();
-    for block_start in starts {
-        let block_end = block_close
-            .find_at(raw, block_start.end())
-            .ok_or_else(|| malformed(Some(EnvelopeFormat::Dsml), "unclosed DSML block"))?;
-        let block = &raw[block_start.end()..block_end.start()];
-        let mut search_at = 0usize;
-        let mut found_invoke = false;
-        while let Some(invoke) = invoke_open.captures(&block[search_at..]) {
-            found_invoke = true;
-            let full = invoke.get(0).unwrap();
-            let invoke_start = search_at + full.start();
-            let invoke_content_start = search_at + full.end();
-            let close = invoke_close
-                .find_at(block, invoke_content_start)
-                .ok_or_else(|| malformed(Some(EnvelopeFormat::Dsml), "unclosed DSML invoke"))?;
-            let body = &block[invoke_content_start..close.start()];
-            let tool_name = invoke.get(1).unwrap().as_str().trim().to_string();
-            let mut args = serde_json::Map::new();
-            let mut seen = HashSet::new();
-            let mut parameter_search_at = 0usize;
-            let mut found_parameter = false;
-            while let Some(parameter) = parameter_open.captures(&body[parameter_search_at..]) {
-                found_parameter = true;
-                let p_full = parameter.get(0).unwrap();
-                let p_start = parameter_search_at + p_full.start();
-                let p_body_start = parameter_search_at + p_full.end();
-                let p_close = parameter_close.find_at(body, p_body_start).ok_or_else(|| {
-                    malformed(Some(EnvelopeFormat::Dsml), "unclosed DSML parameter")
-                })?;
-                if invoke_close.is_match(&body[p_body_start..p_close.start()]) {
-                    return Err(malformed(
-                        Some(EnvelopeFormat::Dsml),
-                        "unclosed DSML parameter",
-                    ));
-                }
-                let param_name = parameter.get(1).unwrap().as_str().trim().to_string();
-                if !seen.insert(param_name.clone()) {
-                    envelopes.push(failure_envelope(
-                        tool_name.clone(),
-                        format!("__duplicate__:{param_name}"),
-                        block_start.start(),
-                        block_end.end(),
-                        raw,
-                    ));
-                    parameter_search_at = p_close.end();
-                    continue;
-                }
-                let body_raw = body[p_body_start..p_close.start()].trim();
-                let is_json = parameter.get(2).map_or(false, |m| m.as_str() == "false");
-                args.insert(param_name, dsml_parameter_value(body_raw, is_json));
-                parameter_search_at = p_close.end().max(p_start + 1);
-            }
-            if !found_parameter {
-                return Err(malformed(
-                    Some(EnvelopeFormat::Dsml),
-                    "missing DSML parameter",
-                ));
-            }
-            envelopes.push(ExtractedEnvelope {
-                tool_name,
-                arguments_raw: Value::Object(args).to_string(),
-                visible_prefix: raw[..block_start.start()].to_string(),
-                visible_suffix: raw[block_end.end()..].to_string(),
-                format: EnvelopeFormat::Dsml,
-                repair_hints: Vec::new(),
-            });
-            search_at = close.end().max(invoke_start + 1);
-        }
-        if !found_invoke {
-            return Err(malformed(Some(EnvelopeFormat::Dsml), "missing DSML invoke"));
-        }
+    for block_start in &starts {
+        envelopes.extend(DsmlBlock::locate(raw, block_start)?.envelopes()?);
     }
     Ok(envelopes)
 }
 
-fn extract_tool_call(raw: &str) -> Result<Vec<ExtractedEnvelope>, EnvelopeError> {
+/// One located `<tool_calls>` block: the raw output, the block's inner
+/// slice, and the raw offsets bounding it. Invoke and parameter parsing
+/// are methods here, so visible prefix/suffix slicing lives in exactly
+/// one place instead of being threaded as bare, swappable offsets
+/// through free functions.
+struct DsmlBlock<'a> {
+    raw: &'a str,
+    block: &'a str,
+    /// Raw offset where the block's open tag starts (visible prefix end).
+    start: usize,
+    /// Raw offset just past the block's close tag (visible suffix start).
+    end: usize,
+}
+
+impl<'a> DsmlBlock<'a> {
+    fn locate(raw: &'a str, block_start: &Match) -> Result<DsmlBlock<'a>, EnvelopeError> {
+        let block_end = DSML_PATTERNS
+            .block_close
+            .find_at(raw, block_start.end())
+            .ok_or_else(|| malformed(Some(EnvelopeFormat::Dsml), "unclosed DSML block"))?;
+        Ok(DsmlBlock {
+            raw,
+            block: &raw[block_start.end()..block_end.start()],
+            start: block_start.start(),
+            end: block_end.end(),
+        })
+    }
+
+    fn visible_prefix(&self) -> String {
+        self.raw[..self.start].to_string()
+    }
+
+    fn visible_suffix(&self) -> String {
+        self.raw[self.end..].to_string()
+    }
+
+    /// Scan the block: per-invoke parse, then collect.
+    fn envelopes(&self) -> Result<Vec<ExtractedEnvelope>, EnvelopeError> {
+        let mut envelopes = Vec::new();
+        let mut search_at = 0usize;
+        let mut found_invoke = false;
+        while let Some(invoke) = DSML_PATTERNS.invoke_open.captures(&self.block[search_at..]) {
+            found_invoke = true;
+            let (parsed, resume_at) = self.parse_invoke(&invoke, search_at)?;
+            envelopes.extend(parsed);
+            search_at = resume_at;
+        }
+        if !found_invoke {
+            return Err(malformed(Some(EnvelopeFormat::Dsml), "missing DSML invoke"));
+        }
+        Ok(envelopes)
+    }
+
+    /// Parse one `<invoke>` element into its envelopes: each duplicate parameter
+    /// yields a soft-failure envelope (parsing continues, first value wins),
+    /// followed by the invoke's success envelope. Returns the invoke's envelopes
+    /// plus the block offset where scanning for the next invoke resumes.
+    fn parse_invoke(
+        &self,
+        invoke: &Captures<'_>,
+        search_at: usize,
+    ) -> Result<(Vec<ExtractedEnvelope>, usize), EnvelopeError> {
+        let full = invoke.get(0).unwrap();
+        let invoke_start = search_at + full.start();
+        let invoke_content_start = search_at + full.end();
+        let close = DSML_PATTERNS
+            .invoke_close
+            .find_at(self.block, invoke_content_start)
+            .ok_or_else(|| malformed(Some(EnvelopeFormat::Dsml), "unclosed DSML invoke"))?;
+        let body = &self.block[invoke_content_start..close.start()];
+        let tool_name = invoke.get(1).unwrap().as_str().trim().to_string();
+        let (args, mut envelopes) = self.collect_parameters(body, &tool_name)?;
+        envelopes.push(ExtractedEnvelope {
+            tool_name,
+            arguments_raw: Value::Object(args).to_string(),
+            visible_prefix: self.visible_prefix(),
+            visible_suffix: self.visible_suffix(),
+            format: EnvelopeFormat::Dsml,
+            repair_hints: Vec::new(),
+        });
+        Ok((envelopes, close.end().max(invoke_start + 1)))
+    }
+
+    /// Collect one invoke body's `<parameter>` elements into an arguments map.
+    /// Each duplicate parameter yields a soft-failure envelope in the returned
+    /// vec (parsing continues, first value wins); structural problems are `Err`.
+    fn collect_parameters(
+        &self,
+        body: &str,
+        tool_name: &str,
+    ) -> Result<(serde_json::Map<String, Value>, Vec<ExtractedEnvelope>), EnvelopeError> {
+        let mut args = serde_json::Map::new();
+        let mut envelopes = Vec::new();
+        let mut seen = HashSet::new();
+        let mut parameter_search_at = 0usize;
+        let mut found_parameter = false;
+        while let Some(parameter) = DSML_PATTERNS
+            .parameter_open
+            .captures(&body[parameter_search_at..])
+        {
+            found_parameter = true;
+            let p_full = parameter.get(0).unwrap();
+            let p_start = parameter_search_at + p_full.start();
+            let p_body_start = parameter_search_at + p_full.end();
+            let p_close = DSML_PATTERNS
+                .parameter_close
+                .find_at(body, p_body_start)
+                .ok_or_else(|| malformed(Some(EnvelopeFormat::Dsml), "unclosed DSML parameter"))?;
+            if DSML_PATTERNS
+                .invoke_close
+                .is_match(&body[p_body_start..p_close.start()])
+            {
+                return Err(malformed(
+                    Some(EnvelopeFormat::Dsml),
+                    "unclosed DSML parameter",
+                ));
+            }
+            let param_name = parameter.get(1).unwrap().as_str().trim().to_string();
+            if !seen.insert(param_name.clone()) {
+                envelopes.push(failure_envelope(
+                    tool_name.to_string(),
+                    format!("__duplicate__:{param_name}"),
+                    self.start,
+                    self.end,
+                    self.raw,
+                ));
+                parameter_search_at = p_close.end();
+                continue;
+            }
+            let body_raw = body[p_body_start..p_close.start()].trim();
+            let is_json = parameter.get(2).is_some_and(|m| m.as_str() == "false");
+            args.insert(param_name, dsml_parameter_value(body_raw, is_json));
+            parameter_search_at = p_close.end().max(p_start + 1);
+        }
+        if !found_parameter {
+            return Err(malformed(
+                Some(EnvelopeFormat::Dsml),
+                "missing DSML parameter",
+            ));
+        }
+        Ok((args, envelopes))
+    }
+}
+
+/// Open and close tag spans of one `<tool_call>` envelope in the raw
+/// output: payload is `open.end..close.start`, visible prefix ends at
+/// `open.start`, visible suffix starts at `close.end`.
+struct XmlToolCallSpan {
+    open: Range<usize>,
+    close: Range<usize>,
+}
+
+fn extract_xml_tool_call(raw: &str) -> Result<Vec<ExtractedEnvelope>, EnvelopeError> {
     let open = Regex::new(r#"(?is)<\s*tool_call\b[^>]*>"#).unwrap();
     let Some(start) = open.find(raw) else {
-        return Ok(Vec::new());
+        // ENC-300 D4: no silent empty — without this shape's markers the
+        // declared-format parse fails loudly (the engine maps marker-absent
+        // text to a plain-text turn before parsing, so this fires only for
+        // wrong-format text and names the declared shape).
+        return Err(malformed(
+            Some(EnvelopeFormat::XmlToolCall),
+            "missing tool_call envelope",
+        ));
     };
-    let close_start_rel = raw[start.end()..].to_ascii_lowercase().find("</tool_call>");
-    if close_start_rel.is_none() {
-        // No closing tag. Recover only when this is EOS truncation: the open
-        // tag must be the last one in the text (no second <tool_call later).
-        let has_later_open = open.find_at(raw, start.end()).is_some();
-        if has_later_open {
+    let Some(close_start_rel) = raw[start.end()..].to_ascii_lowercase().find("</tool_call>") else {
+        // No closing tag. Recovery is allowed only for EOS truncation: the
+        // open tag must be the last one in the text and the payload must be
+        // non-empty. The arg-key/arg-value sub-shape requires an explicit
+        // close and never recovers.
+        if open.find_at(raw, start.end()).is_some() {
             return Err(malformed(
-                Some(EnvelopeFormat::ToolCall),
+                Some(EnvelopeFormat::XmlToolCall),
                 "unclosed tool_call",
             ));
         }
         let payload = raw[start.end()..].trim();
-        if payload.contains("<arg_key>") {
-            // GLM format requires explicit close; cannot recover truncated GLM.
+        if payload.is_empty() {
             return Err(malformed(
-                Some(EnvelopeFormat::ToolCall),
+                Some(EnvelopeFormat::XmlToolCall),
+                "invalid tool_call payload",
+            ));
+        }
+        if payload.contains("<arg_key>") {
+            return Err(malformed(
+                Some(EnvelopeFormat::XmlToolCall),
                 "unclosed tool_call",
             ));
         }
-        let value = repair_json(payload)
-            .map_err(|_| malformed(Some(EnvelopeFormat::ToolCall), "invalid tool_call payload"))?;
-        let mut repair_hints = vec![
-            "recovered unclosed tool_call envelope truncated at end of output".to_string(),
-        ];
-        if payload.contains('\'') {
-            repair_hints.push("converted single quotes to double quotes".to_string());
-        }
-        return values_from_payload(
-            value,
-            EnvelopeFormat::ToolCall,
-            raw[..start.start()].to_string(),
-            String::new(),
-            repair_hints,
-        );
-    }
-    let close_start = start.end() + close_start_rel.unwrap();
-    let close_end = close_start + "</tool_call>".len();
-    let payload = raw[start.end()..close_start].trim();
+        return recover_truncated_xml_tool_call(raw, &start);
+    };
+    let close_start = start.end() + close_start_rel;
+    parse_closed_xml_tool_call(
+        raw,
+        XmlToolCallSpan {
+            open: start.start()..start.end(),
+            close: close_start..close_start + "</tool_call>".len(),
+        },
+    )
+}
+
+/// Parse an XmlToolCall (`<tool_call>`) envelope with both tags present.
+/// The `<arg_key>`/`<arg_value>` payload sub-shape is detected
+/// deterministically inside this parser (ENC-300 D1): it stays a sub-shape of
+/// the declared XmlToolCall format, never a separately sniffed dialect.
+fn parse_closed_xml_tool_call(
+    raw: &str,
+    span: XmlToolCallSpan,
+) -> Result<Vec<ExtractedEnvelope>, EnvelopeError> {
+    let payload = raw[span.open.end..span.close.start].trim();
     if payload.contains("<arg_key>") {
-        return extract_glm_tool_call(raw, start.start(), close_end, payload);
+        return extract_arg_key_value_xml_tool_call(raw, span.open.start, span.close.end, payload);
     }
-    let value = repair_json(payload)
-        .map_err(|_| malformed(Some(EnvelopeFormat::ToolCall), "invalid tool_call payload"))?;
+    let value = repair_json(payload).map_err(|_| {
+        malformed(
+            Some(EnvelopeFormat::XmlToolCall),
+            "invalid tool_call payload",
+        )
+    })?;
     let repair_hints = if payload.contains('\'') {
         vec!["converted single quotes to double quotes".to_string()]
     } else {
@@ -579,24 +766,51 @@ fn extract_tool_call(raw: &str) -> Result<Vec<ExtractedEnvelope>, EnvelopeError>
     };
     values_from_payload(
         value,
-        EnvelopeFormat::ToolCall,
-        raw[..start.start()].to_string(),
-        raw[close_end..].to_string(),
+        EnvelopeFormat::XmlToolCall,
+        raw[..span.open.start].to_string(),
+        raw[span.close.end..].to_string(),
         repair_hints,
     )
 }
 
-fn extract_glm_tool_call(
+/// Recover an EOS-truncated `<tool_call>` envelope: the open tag is the last
+/// one in the text and the payload holds non-arg-key content.
+fn recover_truncated_xml_tool_call(
+    raw: &str,
+    start: &Match,
+) -> Result<Vec<ExtractedEnvelope>, EnvelopeError> {
+    let payload = raw[start.end()..].trim();
+    let value = repair_json(payload).map_err(|_| {
+        malformed(
+            Some(EnvelopeFormat::XmlToolCall),
+            "invalid tool_call payload",
+        )
+    })?;
+    let mut repair_hints =
+        vec!["recovered unclosed tool_call envelope truncated at end of output".to_string()];
+    if payload.contains('\'') {
+        repair_hints.push("converted single quotes to double quotes".to_string());
+    }
+    values_from_payload(
+        value,
+        EnvelopeFormat::XmlToolCall,
+        raw[..start.start()].to_string(),
+        String::new(),
+        repair_hints,
+    )
+}
+
+fn extract_arg_key_value_xml_tool_call(
     raw: &str,
     start: usize,
     end: usize,
     payload: &str,
 ) -> Result<Vec<ExtractedEnvelope>, EnvelopeError> {
-    let glm = Regex::new(r#"(?is)^\s*([a-zA-Z0-9_]+)\s*<arg_key>([^<]+)</arg_key>\s*<arg_value>(.*?)</arg_value>\s*$"#)
+    let arg_key_value = Regex::new(r#"(?is)^\s*([a-zA-Z0-9_]+)\s*<arg_key>([^<]+)</arg_key>\s*<arg_value>(.*?)</arg_value>\s*$"#)
         .unwrap();
-    let caps = glm
+    let caps = arg_key_value
         .captures(payload)
-        .ok_or_else(|| malformed(Some(EnvelopeFormat::ToolCall), "invalid GLM payload"))?;
+        .ok_or_else(|| malformed(Some(EnvelopeFormat::XmlToolCall), "invalid arg-key payload"))?;
     let key = caps.get(2).unwrap().as_str().trim();
     let raw_value = caps.get(3).unwrap().as_str().trim();
     let value = repair_json(raw_value)
@@ -606,7 +820,7 @@ fn extract_glm_tool_call(
         arguments_raw: Value::Object([(key.to_string(), value)].into_iter().collect()).to_string(),
         visible_prefix: raw[..start].to_string(),
         visible_suffix: raw[end..].to_string(),
-        format: EnvelopeFormat::ToolCall,
+        format: EnvelopeFormat::XmlToolCall,
         repair_hints: Vec::new(),
     }])
 }
@@ -738,8 +952,14 @@ fn dsml_parameter_value(raw: &str, is_json: bool) -> Value {
     }
 }
 
-fn normalize_model_text(raw: &str) -> String {
-    let folded = normalize_spaced_dsml(&raw.replace('｜', "|"));
+fn normalize_model_text(raw: &str, format: ToolCallFormat) -> String {
+    // ENC-300 m5: the spaced-DSML collapse (including the fullwidth-pipe
+    // fold) runs only for Dsml-declared parses; other shapes parse raw text.
+    let folded = if format == ToolCallFormat::Dsml {
+        normalize_spaced_dsml(&raw.replace('｜', "|"))
+    } else {
+        raw.to_string()
+    };
     let mut lines = Vec::new();
     for line in folded.lines() {
         let trimmed = line.trim_start();
@@ -808,10 +1028,17 @@ fn push_repair(repairs: &mut Vec<String>, repair: &str) {
 }
 
 fn format_hint(format: EnvelopeFormat) -> Option<String> {
-    match format {
-        EnvelopeFormat::Dsml => Some("dsml".to_string()),
-        _ => None,
-    }
+    // Shape names ride the shared ToolCallFormat table (ENC-300 D1); the
+    // "dsml" hint is kept byte-identical.
+    let format = match format {
+        EnvelopeFormat::Dsml => ToolCallFormat::Dsml,
+        EnvelopeFormat::BracketArray => ToolCallFormat::BracketArray,
+        EnvelopeFormat::XmlToolCall => ToolCallFormat::XmlToolCall,
+        EnvelopeFormat::Cdata => ToolCallFormat::Cdata,
+        EnvelopeFormat::CallBrace => ToolCallFormat::CallBrace,
+        EnvelopeFormat::RawJson => ToolCallFormat::RawJson,
+    };
+    format.format_hint().map(str::to_string)
 }
 
 fn malformed(format: Option<EnvelopeFormat>, detail: &str) -> EnvelopeError {

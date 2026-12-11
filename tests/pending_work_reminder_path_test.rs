@@ -1,50 +1,36 @@
 #![cfg(feature = "lalr-harness")]
 
-use std::sync::Arc;
-
 use agent_core::action::AgentAction;
 use agent_core::engine::{AgentEngine, SessionIoParams};
-use agent_core::events::AgentError;
-use agent_core::host::{AgentToolExecutor, AgentTransport, NoOpSummarizer};
-use agent_core::message::{AgentMessage, AgentRole, ToolCallRecord, ToolResultRecord};
+use agent_core::message::{AgentMessage, AgentRole, MessageMeta};
 use agent_core::session::{AgentConfig, SessionCapabilities};
 use agent_core::turn_io::{FinishReason, ModelRequest, ModelResponse};
 use serde_json::json;
 
-struct PanicTransport;
-
-impl AgentTransport for PanicTransport {
-    fn complete_model_turn(&self, _: ModelRequest) -> Result<ModelResponse, AgentError> {
-        panic!("transport callback is not used by submit-path tests");
-    }
-}
-
-struct PanicExecutor;
-
-impl AgentToolExecutor for PanicExecutor {
-    fn execute_tools(&self, _: Vec<ToolCallRecord>) -> Result<Vec<ToolResultRecord>, AgentError> {
-        panic!("tool executor callback is not used by submit-path tests");
-    }
-}
-
 #[test]
 fn pending_work_reminder_filters_superseded_from_wire() {
     let eng = engine();
-    let handle = eng.create_session(
-        vec![
-            message("u1", AgentRole::User, "ship"),
-            AgentMessage {
-                id: "old-tool".into(),
-                role: AgentRole::Tool,
-                content: "superseded payload".into(),
-                metadata: json!({"superseded": true}),
-            },
-        ],
-        pending_config(),
-        pending_caps(),
-        json!({"pending_work": ["verify failing tests"]}),
-        io(),
-    );
+    let handle = eng
+        .create_session(
+            vec![
+                message("u1", AgentRole::User, "ship"),
+                AgentMessage {
+                    id: "old-tool".into(),
+                    role: AgentRole::Tool,
+                    content: "superseded payload".into(),
+                    metadata: {
+                        let mut meta = MessageMeta::new();
+                        meta.mark_superseded();
+                        meta
+                    },
+                },
+            ],
+            pending_config(),
+            pending_caps(),
+            json!({"pending_work": ["verify failing tests"]}),
+            io(),
+        )
+        .expect("valid config creates session");
 
     let request = pending_request(&eng, &handle);
 
@@ -64,13 +50,15 @@ fn pending_work_reminder_filters_superseded_from_wire() {
 #[test]
 fn pending_work_reminder_threads_provider_context_snapshot() {
     let eng = engine();
-    let handle = eng.create_session(
-        vec![message("u1", AgentRole::User, "ship")],
-        pending_config(),
-        pending_caps(),
-        json!({"pending_work": ["verify failing tests"]}),
-        io(),
-    );
+    let handle = eng
+        .create_session(
+            vec![message("u1", AgentRole::User, "ship")],
+            pending_config(),
+            pending_caps(),
+            json!({"pending_work": ["verify failing tests"]}),
+            io(),
+        )
+        .expect("valid config creates session");
 
     let request = pending_request(&eng, &handle);
 
@@ -80,12 +68,8 @@ fn pending_work_reminder_threads_provider_context_snapshot() {
     assert!(request.state_ledger_delta_json.is_some());
 }
 
-fn engine() -> AgentEngine<PanicTransport, PanicExecutor, NoOpSummarizer> {
-    AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(PanicExecutor),
-        Arc::new(NoOpSummarizer),
-    )
+fn engine() -> AgentEngine {
+    AgentEngine::new()
 }
 
 fn pending_config() -> AgentConfig {
@@ -105,20 +89,11 @@ fn pending_caps() -> SessionCapabilities {
 }
 
 fn io() -> SessionIoParams {
-    SessionIoParams {
-        provider: "anthropic".into(),
-        context_window_tokens: 200_000,
-        tool_catalog_json: "[]".into(),
-        tool_schema_registry_json: "[]".into(),
-        tools_schema_json: "[]".into(),
-        system_prompt: "sys".into(),
-    }
+    SessionIoParams::new("anthropic".into(), 200_000, "[]".into(), "sys".into())
+        .expect("valid test io params")
 }
 
-fn pending_request(
-    engine: &AgentEngine<PanicTransport, PanicExecutor, NoOpSummarizer>,
-    handle: &agent_core::SessionHandle,
-) -> ModelRequest {
+fn pending_request(engine: &AgentEngine, handle: &agent_core::SessionHandle) -> ModelRequest {
     assert!(matches!(
         engine.next_action(handle),
         AgentAction::CallModel(_)
@@ -143,6 +118,6 @@ fn message(id: &str, role: AgentRole, content: &str) -> AgentMessage {
         id: id.into(),
         role,
         content: content.into(),
-        metadata: serde_json::Value::Null,
+        metadata: MessageMeta::new(),
     }
 }

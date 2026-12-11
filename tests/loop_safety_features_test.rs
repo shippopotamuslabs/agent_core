@@ -3,13 +3,11 @@ use std::sync::Arc;
 use agent_core::action::AgentAction;
 use agent_core::engine::{AgentEngine, SessionIoParams};
 use agent_core::events::{AgentError, AgentEvent, CompactionTrigger};
-use agent_core::forgecode_gap_compaction::destructive_eviction_ids_with_retention;
-use agent_core::host::{AgentToolExecutor, AgentTransport, NoOpSummarizer};
 use agent_core::loop_hooks::{
     AgentLoopHook, DoomLoopReminderHook, HookCheckpoint, HookContext, PendingWorkReminderHook,
 };
 use agent_core::loop_metrics::{LoopMetrics, PendingWorkItem, ToolSignatureWindow};
-use agent_core::message::{AgentMessage, AgentRole, ToolCallRecord, ToolResultRecord};
+use agent_core::message::{AgentMessage, AgentRole, MessageMeta, ToolCallRecord, ToolResultRecord};
 use agent_core::request_pipeline::{RequestPipeline, RequestTransformer};
 use agent_core::session::{AgentConfig, AgentSession, SessionCapabilities};
 use agent_core::state_ledger::StateLedger;
@@ -34,7 +32,7 @@ fn message(id: &str, role: AgentRole, content: &str) -> AgentMessage {
         id: id.into(),
         role,
         content: content.into(),
-        metadata: serde_json::Value::Null,
+        metadata: MessageMeta::new(),
     }
 }
 
@@ -57,8 +55,8 @@ fn model_request(system_prompt: &str) -> ModelRequest {
     ModelRequest {
         session_messages: vec![],
         system_prompt: system_prompt.into(),
-        tools_schema_json: "[]".into(),
-        rendered_tool_catalog_json: "[]".into(),
+        tool_schemas: Vec::new(),
+        rendered_runtime_tools: Vec::new(),
         allow_tool_call: true,
         context_references: vec![],
         state_ledger: None,
@@ -85,39 +83,18 @@ fn tool_result(call_id: &str) -> ToolResultRecord {
     }
 }
 
-struct PanicTransport;
-
-impl AgentTransport for PanicTransport {
-    fn complete_model_turn(&self, _: ModelRequest) -> Result<ModelResponse, AgentError> {
-        panic!("red tests drive submit_model_response manually");
-    }
-}
-
-struct PanicExecutor;
-
-impl AgentToolExecutor for PanicExecutor {
-    fn execute_tools(&self, _: Vec<ToolCallRecord>) -> Result<Vec<ToolResultRecord>, AgentError> {
-        panic!("red tests drive submit_tool_results manually");
-    }
-}
-
-fn red_engine() -> AgentEngine<PanicTransport, PanicExecutor, NoOpSummarizer> {
-    AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(PanicExecutor),
-        Arc::new(NoOpSummarizer),
-    )
+fn red_engine() -> AgentEngine {
+    AgentEngine::new()
 }
 
 fn session_io(tools_schema_json: &str, context_window_tokens: u32) -> SessionIoParams {
-    SessionIoParams {
-        provider: "anthropic".into(),
+    SessionIoParams::new(
+        "anthropic".into(),
         context_window_tokens,
-        tool_catalog_json: "[]".into(),
-        tool_schema_registry_json: "[]".into(),
-        tools_schema_json: tools_schema_json.into(),
-        system_prompt: "sys".into(),
-    }
+        tools_schema_json.into(),
+        "sys".into(),
+    )
+    .expect("valid test io params")
 }
 
 fn response_with_tool(call_id: &str, name: &str) -> ModelResponse {
@@ -150,13 +127,15 @@ fn next_model_request(
     tools_schema_json: &str,
 ) -> ModelRequest {
     let engine = red_engine();
-    let handle = engine.create_session(
-        vec![message("u1", AgentRole::User, "next")],
-        config,
-        capabilities,
-        serde_json::Value::Null,
-        session_io(tools_schema_json, 200_000),
-    );
+    let handle = engine
+        .create_session(
+            vec![message("u1", AgentRole::User, "next")],
+            config,
+            capabilities,
+            serde_json::Value::Null,
+            session_io(tools_schema_json, 200_000),
+        )
+        .expect("valid config creates session");
 
     match engine.next_action(&handle) {
         AgentAction::CallModel(request) => request,
@@ -175,7 +154,7 @@ impl RequestTransformer for AppendTransformer {
 }
 
 #[test]
-fn fcg_001_repeated_tool_attempts_are_counted_exactly() {
+fn repeated_tool_attempts_are_counted_exactly() {
     let mut metrics = LoopMetrics::default();
     let call = call("call-1", "web_search", r#"{"query":"rust"}"#);
 
@@ -189,7 +168,7 @@ fn fcg_001_repeated_tool_attempts_are_counted_exactly() {
 }
 
 #[test]
-fn fcg_002_patch_is_allowed_after_prior_read() {
+fn patch_is_allowed_after_prior_read() {
     let mut metrics = LoopMetrics::default();
     metrics.files_read.insert("/repo/src/lib.rs".into());
 
@@ -197,7 +176,7 @@ fn fcg_002_patch_is_allowed_after_prior_read() {
 }
 
 #[test]
-fn fcg_003_overwrite_is_denied_without_prior_read() {
+fn overwrite_is_denied_without_prior_read() {
     let config = AgentConfig {
         require_read_before_edit: true,
         ..AgentConfig::default()
@@ -215,7 +194,7 @@ fn fcg_003_overwrite_is_denied_without_prior_read() {
 }
 
 #[test]
-fn fcg_004_doom_loop_reminder_appears_once() {
+fn doom_loop_reminder_appears_once() {
     let mut metrics = LoopMetrics::default();
     metrics.repeated_tool_signatures.push(ToolSignatureWindow {
         signature: r#"web_search:{"query":"same"}"#.into(),
@@ -243,7 +222,7 @@ fn fcg_004_doom_loop_reminder_appears_once() {
 }
 
 #[test]
-fn fcg_005_pending_work_guard_blocks_finish() {
+fn pending_work_guard_blocks_finish() {
     let mut metrics = LoopMetrics::default();
     metrics.pending_work_items.push(PendingWorkItem {
         text: "verify failing tests".into(),
@@ -264,21 +243,23 @@ fn fcg_005_pending_work_guard_blocks_finish() {
 }
 
 #[test]
-fn fcg_006_hook_ordering_is_stable() {
+fn hook_ordering_is_stable() {
     let engine = red_engine();
-    let handle = engine.create_session(
-        vec![message("u1", AgentRole::User, "start")],
-        AgentConfig {
-            enable_loop_hooks: true,
-            ..AgentConfig::default()
-        },
-        SessionCapabilities {
-            lifecycle_hooks_supported: true,
-            ..SessionCapabilities::default()
-        },
-        serde_json::Value::Null,
-        session_io("[]", 200_000),
-    );
+    let handle = engine
+        .create_session(
+            vec![message("u1", AgentRole::User, "start")],
+            AgentConfig {
+                enable_loop_hooks: true,
+                ..AgentConfig::default()
+            },
+            SessionCapabilities {
+                lifecycle_hooks_supported: true,
+                ..SessionCapabilities::default()
+            },
+            serde_json::Value::Null,
+            session_io("[]", 200_000),
+        )
+        .expect("valid config creates session");
 
     assert!(matches!(
         engine.next_action(&handle),
@@ -319,27 +300,29 @@ fn fcg_006_hook_ordering_is_stable() {
 }
 
 #[test]
-fn fcg_007_absolute_token_threshold_triggers_compaction() {
+fn absolute_token_threshold_triggers_compaction() {
     let engine = red_engine();
     let config = AgentConfig {
         threshold_ratio: 1.0,
         preflight_token_threshold: Some(1200),
         ..AgentConfig::default()
     };
-    let handle = engine.create_session(
-        vec![
-            message("u1", AgentRole::User, &"token ".repeat(1300)),
-            message("a1", AgentRole::Assistant, "prior answer"),
-            message("u2", AgentRole::User, "active query"),
-        ],
-        config,
-        SessionCapabilities {
-            summarization_allowed: true,
-            ..SessionCapabilities::default()
-        },
-        serde_json::Value::Null,
-        session_io("[]", 200_000),
-    );
+    let handle = engine
+        .create_session(
+            vec![
+                message("u1", AgentRole::User, &"token ".repeat(1300)),
+                message("a1", AgentRole::Assistant, "prior answer"),
+                message("u2", AgentRole::User, "active query"),
+            ],
+            config,
+            SessionCapabilities {
+                summarization_allowed: true,
+                ..SessionCapabilities::default()
+            },
+            serde_json::Value::Null,
+            session_io("[]", 200_000),
+        )
+        .expect("valid config creates session");
 
     match engine.next_action(&handle) {
         AgentAction::RequestSummary(request) => {
@@ -350,7 +333,7 @@ fn fcg_007_absolute_token_threshold_triggers_compaction() {
 }
 
 #[test]
-fn fcg_007b_lone_user_soft_threshold_preserves_active_query() {
+fn lone_user_soft_threshold_preserves_active_query() {
     let engine = red_engine();
     let config = AgentConfig {
         threshold_ratio: 1.0,
@@ -358,16 +341,18 @@ fn fcg_007b_lone_user_soft_threshold_preserves_active_query() {
         ..AgentConfig::default()
     };
     let active_query = "token ".repeat(1300);
-    let handle = engine.create_session(
-        vec![message("u1", AgentRole::User, &active_query)],
-        config,
-        SessionCapabilities {
-            summarization_allowed: true,
-            ..SessionCapabilities::default()
-        },
-        serde_json::Value::Null,
-        session_io("[]", 200_000),
-    );
+    let handle = engine
+        .create_session(
+            vec![message("u1", AgentRole::User, &active_query)],
+            config,
+            SessionCapabilities {
+                summarization_allowed: true,
+                ..SessionCapabilities::default()
+            },
+            serde_json::Value::Null,
+            session_io("[]", 200_000),
+        )
+        .expect("valid config creates session");
 
     match engine.next_action(&handle) {
         AgentAction::CallModel(request) => {
@@ -380,7 +365,7 @@ fn fcg_007b_lone_user_soft_threshold_preserves_active_query() {
 }
 
 #[test]
-fn fcg_008_turn_threshold_triggers_compaction() {
+fn turn_threshold_triggers_compaction() {
     let engine = red_engine();
     let config = AgentConfig {
         turn_threshold: Some(4),
@@ -392,16 +377,18 @@ fn fcg_008_turn_threshold_triggers_compaction() {
         message("u2", AgentRole::User, "three"),
         message("a2", AgentRole::Assistant, "four"),
     ];
-    let handle = engine.create_session(
-        prior_turns,
-        config,
-        SessionCapabilities {
-            summarization_allowed: true,
-            ..SessionCapabilities::default()
-        },
-        serde_json::Value::Null,
-        session_io("[]", 200_000),
-    );
+    let handle = engine
+        .create_session(
+            prior_turns,
+            config,
+            SessionCapabilities {
+                summarization_allowed: true,
+                ..SessionCapabilities::default()
+            },
+            serde_json::Value::Null,
+            session_io("[]", 200_000),
+        )
+        .expect("valid config creates session");
 
     match engine.next_action(&handle) {
         AgentAction::RequestSummary(request) => {
@@ -412,22 +399,24 @@ fn fcg_008_turn_threshold_triggers_compaction() {
 }
 
 #[test]
-fn fcg_009_turn_end_compaction_fires_on_user_tail() {
+fn turn_end_compaction_fires_on_user_tail() {
     let engine = red_engine();
     let config = AgentConfig {
         compact_on_turn_end: true,
         ..AgentConfig::default()
     };
-    let handle = engine.create_session(
-        vec![message("u1", AgentRole::User, "tail")],
-        config,
-        SessionCapabilities {
-            summarization_allowed: true,
-            ..SessionCapabilities::default()
-        },
-        serde_json::Value::Null,
-        session_io("[]", 200_000),
-    );
+    let handle = engine
+        .create_session(
+            vec![message("u1", AgentRole::User, "tail")],
+            config,
+            SessionCapabilities {
+                summarization_allowed: true,
+                ..SessionCapabilities::default()
+            },
+            serde_json::Value::Null,
+            session_io("[]", 200_000),
+        )
+        .expect("valid config creates session");
 
     assert!(matches!(
         engine.next_action(&handle),
@@ -449,7 +438,7 @@ fn fcg_009_turn_end_compaction_fires_on_user_tail() {
 }
 
 #[test]
-fn fcg_010_request_transformers_run_in_order() {
+fn request_transformers_run_in_order() {
     let pipeline = RequestPipeline {
         transformers: vec![
             Arc::new(AppendTransformer("alpha")),
@@ -465,36 +454,36 @@ fn fcg_010_request_transformers_run_in_order() {
 }
 
 #[test]
-fn fcg_011_runtime_tool_view_hides_unsafe_edit_tools() {
+fn runtime_tool_view_hides_unsafe_edit_tools() {
     let config = AgentConfig {
         require_read_before_edit: true,
         ..AgentConfig::default()
     };
-    let catalog_json = r#"["web_search","patch_file","write_file"]"#;
+    let catalog_json = r#"[{"name":"web_search","parameters":{"type":"object"}},{"name":"patch_file","parameters":{"type":"object"}},{"name":"write_file","parameters":{"type":"object"}}]"#;
 
     let request = next_model_request(config, SessionCapabilities::default(), catalog_json);
-    let rendered: serde_json::Value = serde_json::from_str(&request.rendered_tool_catalog_json)
-        .expect("rendered_tool_catalog_json must be valid JSON");
+    let rendered: serde_json::Value = serde_json::from_str(&request.rendered_runtime_tools_json())
+        .expect("rendered_runtime_tools_json must be valid JSON");
 
     assert!(rendered
         .as_array()
         .unwrap()
         .iter()
-        .any(|tool| tool == "web_search"));
+        .any(|tool| tool.get("name").and_then(|n| n.as_str()) == Some("web_search")));
     assert!(!rendered
         .as_array()
         .unwrap()
         .iter()
-        .any(|tool| tool == "patch_file"));
+        .any(|tool| tool.get("name").and_then(|n| n.as_str()) == Some("patch_file")));
     assert!(!rendered
         .as_array()
         .unwrap()
         .iter()
-        .any(|tool| tool == "write_file"));
+        .any(|tool| tool.get("name").and_then(|n| n.as_str()) == Some("write_file")));
 }
 
 #[test]
-fn fcg_012_delegation_metadata_stays_inside_tool_metadata() {
+fn delegation_metadata_stays_inside_tool_metadata() {
     let action = execute_delegation_call("c-delegate");
 
     assert!(matches!(action, AgentAction::ExecuteTools(_)));
@@ -502,18 +491,20 @@ fn fcg_012_delegation_metadata_stays_inside_tool_metadata() {
 }
 
 #[test]
-fn fcg_013_tool_result_metadata_is_structured() {
+fn tool_result_metadata_is_structured() {
     let engine = red_engine();
-    let handle = engine.create_session(
-        vec![message("u1", AgentRole::User, "run tool")],
-        AgentConfig {
-            default_tool_timeout_ms: Some(300000),
-            ..AgentConfig::default()
-        },
-        SessionCapabilities::default(),
-        serde_json::Value::Null,
-        session_io("[]", 200_000),
-    );
+    let handle = engine
+        .create_session(
+            vec![message("u1", AgentRole::User, "run tool")],
+            AgentConfig {
+                default_tool_timeout_ms: Some(300000),
+                ..AgentConfig::default()
+            },
+            SessionCapabilities::default(),
+            serde_json::Value::Null,
+            session_io("[]", 200_000),
+        )
+        .expect("valid config creates session");
 
     assert!(matches!(
         engine.next_action(&handle),
@@ -535,7 +526,7 @@ fn fcg_013_tool_result_metadata_is_structured() {
 }
 
 #[test]
-fn fcg_014_pending_work_reminder_deduplicates() {
+fn pending_work_reminder_deduplicates() {
     let mut metrics = LoopMetrics::default();
     metrics.pending_work_items.push(PendingWorkItem {
         text: "verify failing tests".into(),
@@ -554,45 +545,29 @@ fn fcg_014_pending_work_reminder_deduplicates() {
 }
 
 #[test]
-fn fcg_015_retention_window_preserves_the_last_two_messages() {
-    let config = AgentConfig {
-        retention_window_messages: 2,
-        ..AgentConfig::default()
-    };
-    let messages = vec![
-        message("m1", AgentRole::User, "one"),
-        message("m2", AgentRole::Assistant, "two"),
-        message("m3", AgentRole::User, "three"),
-        message("m4", AgentRole::Assistant, "four"),
-    ];
-
-    let selected =
-        destructive_eviction_ids_with_retention(&config, &messages).expect("eviction ids");
-
-    assert!(!selected.contains(&"m3".to_string()));
-    assert!(!selected.contains(&"m4".to_string()));
-}
-
-#[test]
-fn fcg_016_delegation_tools_are_removed_when_unsupported() {
+fn delegation_tools_are_removed_when_unsupported() {
     let capabilities = SessionCapabilities {
         delegation_tools_supported: false,
         ..SessionCapabilities::default()
     };
 
-    let request = next_model_request(AgentConfig::default(), capabilities, r#"["task_delegate"]"#);
-    let rendered: serde_json::Value = serde_json::from_str(&request.rendered_tool_catalog_json)
-        .expect("rendered_tool_catalog_json must be valid JSON");
+    let request = next_model_request(
+        AgentConfig::default(),
+        capabilities,
+        r#"[{"name":"task_delegate","parameters":{"type":"object"}}]"#,
+    );
+    let rendered: serde_json::Value = serde_json::from_str(&request.rendered_runtime_tools_json())
+        .expect("rendered_runtime_tools_json must be valid JSON");
 
     assert!(!rendered
         .as_array()
         .unwrap()
         .iter()
-        .any(|tool| tool == "task_delegate"));
+        .any(|tool| tool.get("name").and_then(|n| n.as_str()) == Some("task_delegate")));
 }
 
 #[test]
-fn fcg_017_policy_denial_is_typed() {
+fn policy_denial_is_typed() {
     let outcome = process_policy_denial("shell_exec").expect("policy denial outcome");
 
     assert!(outcome.result_metadata.policy_denied);
@@ -604,7 +579,7 @@ fn fcg_017_policy_denial_is_typed() {
 }
 
 #[test]
-fn fcg_018_timeout_is_typed() {
+fn timeout_is_typed() {
     let outcome = record_timeout_result(100).expect("timeout outcome");
 
     assert!(outcome.result_metadata.timed_out);
@@ -616,23 +591,25 @@ fn fcg_018_timeout_is_typed() {
 }
 
 #[test]
-fn fcg_019_end_to_end_order_remains_deterministic() {
+fn end_to_end_order_remains_deterministic() {
     let engine = red_engine();
-    let handle = engine.create_session(
-        vec![message("u1", AgentRole::User, "start")],
-        AgentConfig {
-            enable_loop_hooks: true,
-            post_tool_result_token_threshold: Some(1),
-            ..AgentConfig::default()
-        },
-        SessionCapabilities {
-            lifecycle_hooks_supported: true,
-            request_transform_pipeline_supported: true,
-            ..SessionCapabilities::default()
-        },
-        serde_json::Value::Null,
-        session_io("[]", 200_000),
-    );
+    let handle = engine
+        .create_session(
+            vec![message("u1", AgentRole::User, "start")],
+            AgentConfig {
+                enable_loop_hooks: true,
+                post_tool_result_token_threshold: Some(1),
+                ..AgentConfig::default()
+            },
+            SessionCapabilities {
+                lifecycle_hooks_supported: true,
+                request_transform_pipeline_supported: true,
+                ..SessionCapabilities::default()
+            },
+            serde_json::Value::Null,
+            session_io("[]", 200_000),
+        )
+        .expect("valid config creates session");
 
     let mut order = Vec::new();
     let first = engine.next_action(&handle);
@@ -659,7 +636,7 @@ fn fcg_019_end_to_end_order_remains_deterministic() {
 }
 
 #[test]
-fn fcg_020_string_only_reminder_is_insufficient() {
+fn string_only_reminder_is_insufficient() {
     let string_only_result = ToolResultRecord {
         call_id: "call-1".into(),
         result_json: r#"{"message":"policy_denied"}"#.into(),

@@ -1,7 +1,11 @@
 //! Schema-aware coercion modelled on Forge's `schema_coercion.rs`.
+//!
+//! Leaf module (ENC-291): depends only on [`crate::catalog`] and
+//! [`crate::json_repair`], so both [`crate::canonicalize`] and
+//! [`crate::tool_parse`] can use it without a module cycle.
 
 use crate::catalog::ToolSchemaHint;
-use crate::tool_parse::json_repair::repair_json;
+use crate::json_repair::repair_json;
 use serde_json::Value;
 
 /// Coerce a JSON value in-place to match the shape implied by a tool's
@@ -106,8 +110,8 @@ fn coerce_string(s: String, ty: &str) -> Value {
             .map(Value::Number)
             .unwrap_or(Value::String(s)),
         "null" if trimmed.eq_ignore_ascii_case("null") => Value::Null,
-        "array" => coerce_string_to_array(trimmed).unwrap_or_else(|| Value::String(s)),
-        "object" => coerce_string_to_object(trimmed).unwrap_or_else(|| Value::String(s)),
+        "array" => coerce_string_to_array(trimmed).unwrap_or(Value::String(s)),
+        "object" => coerce_string_to_object(trimmed).unwrap_or(Value::String(s)),
         _ if trimmed.eq_ignore_ascii_case("null") => Value::Null,
         _ => Value::String(s),
     }

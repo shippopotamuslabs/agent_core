@@ -1,45 +1,22 @@
-use std::sync::Arc;
-
 use agent_core::action::AgentAction;
 use agent_core::compact::{
     ArtifactSquashCompactionTier, CompactionContext, CompactionOutcome, CompactionTier,
     MicroCompactionTier,
 };
 use agent_core::engine::{AgentEngine, SessionIoParams};
-use agent_core::events::{AgentError, CompactionTrigger};
-use agent_core::host::{AgentToolExecutor, AgentTransport, NoOpSummarizer};
-use agent_core::message::{AgentMessage, AgentRole, ToolCallRecord, ToolResultRecord};
+use agent_core::events::CompactionTrigger;
+use agent_core::message::{AgentMessage, AgentRole, MessageMeta, ToolResultRecord};
 use agent_core::policy::ContextPolicyTier;
 use agent_core::session::{AgentConfig, AgentSession, SessionCapabilities};
 use agent_core::tool_semantics::ToolSemanticsConfig;
-use agent_core::turn_io::{FinishReason, ModelRequest, ModelResponse, RawToolCall};
+use agent_core::turn_io::{FinishReason, ModelResponse, RawToolCall};
 use serde_json::{json, Value};
 
 #[path = "support/tool_semantics_support.rs"]
 mod semantics;
 
-struct PanicTransport;
-
-impl AgentTransport for PanicTransport {
-    fn complete_model_turn(&self, _: ModelRequest) -> Result<ModelResponse, AgentError> {
-        panic!("transport is not used by engine tests");
-    }
-}
-
-struct PanicExecutor;
-
-impl AgentToolExecutor for PanicExecutor {
-    fn execute_tools(&self, _: Vec<ToolCallRecord>) -> Result<Vec<ToolResultRecord>, AgentError> {
-        panic!("executor is not used by engine tests");
-    }
-}
-
-fn engine() -> AgentEngine<PanicTransport, PanicExecutor, NoOpSummarizer> {
-    AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(PanicExecutor),
-        Arc::new(NoOpSummarizer),
-    )
+fn engine() -> AgentEngine {
+    AgentEngine::new()
 }
 
 fn session_with(active_schema: &str, semantics: ToolSemanticsConfig) -> agent_core::SessionHandle {
@@ -49,7 +26,7 @@ fn session_with(active_schema: &str, semantics: ToolSemanticsConfig) -> agent_co
             id: "u1".to_string(),
             role: AgentRole::User,
             content: "write".to_string(),
-            metadata: Value::Null,
+            metadata: MessageMeta::new(),
         }],
         AgentConfig {
             tool_semantics: semantics,
@@ -64,20 +41,15 @@ fn session_with(active_schema: &str, semantics: ToolSemanticsConfig) -> agent_co
             ..SessionCapabilities::default()
         },
         Value::Null,
-        SessionIoParams {
-            provider: "anthropic".to_string(),
-            context_window_tokens: 200_000,
-            tool_catalog_json: r#"[
-              {"name":"open_tools","aliases":[],"reproducible":true,"schema_hint":null},
-              {"name":"search_web","aliases":[],"reproducible":true,"schema_hint":null},
-              {"name":"write_doc","aliases":[],"reproducible":false,"schema_hint":null},
-              {"name":"lookup_memory","aliases":[],"reproducible":true,"schema_hint":null}
-            ]"#.to_string(),
-            tool_schema_registry_json: r#"[{"name":"open_tools"},{"name":"search_web"},{"name":"write_doc"},{"name":"lookup_memory"}]"#.to_string(),
-            tools_schema_json: active_schema.to_string(),
-            system_prompt: "sys".to_string(),
-        },
+        SessionIoParams::new(
+            "anthropic".to_string(),
+            200_000,
+            active_schema.to_string(),
+            "sys".to_string(),
+        )
+        .expect("valid test io params"),
     )
+    .expect("valid config creates session")
 }
 
 fn compaction_ctx() -> CompactionContext {
@@ -98,12 +70,12 @@ fn tool_msg(id: &str, name: &str, content: &str) -> AgentMessage {
         id: id.to_string(),
         role: AgentRole::Tool,
         content: content.to_string(),
-        metadata: json!({ "tool_name": name }),
+        metadata: MessageMeta::new().with_tool_name(name),
     }
 }
 
 #[test]
-fn ts_017_custom_disclosure_tool_is_always_callable() {
+fn ts_017_custom_disclosure_tool_is_gate_exempt() {
     let eng = engine();
     let handle = session_with(
         r#"[{"name":"open_tools","parameters":{}},{"name":"search_web","parameters":{}}]"#,
@@ -157,7 +129,7 @@ fn ts_018_deferred_custom_tool_rejection_names_configured_disclosure_tool() {
         .messages
         .iter()
         .rev()
-        .find(|m| m.role == AgentRole::Tool && m.metadata["call_id"] == "call-write")
+        .find(|m| m.role == AgentRole::Tool && m.metadata.call_id() == Some("call-write"))
         .unwrap();
     let payload: Value = serde_json::from_str(&rejection.content).unwrap();
 
@@ -198,7 +170,7 @@ fn ts_019_missing_disclosure_semantics_fails_closed() {
         .messages
         .iter()
         .rev()
-        .find(|m| m.role == AgentRole::Tool && m.metadata["call_id"] == "call-write")
+        .find(|m| m.role == AgentRole::Tool && m.metadata.call_id() == Some("call-write"))
         .unwrap();
     let payload: Value = serde_json::from_str(&rejection.content).unwrap();
 
@@ -248,13 +220,13 @@ fn ts_024_custom_append_result_skips_truncation() {
         .messages
         .iter()
         .rev()
-        .find(|m| m.role == AgentRole::Tool && m.metadata["call_id"] == "call-write")
+        .find(|m| m.role == AgentRole::Tool && m.metadata.call_id() == Some("call-write"))
         .unwrap();
 
     assert_eq!(tool.content, result_json);
     let result: Value = serde_json::from_str(&tool.content).unwrap();
     assert_eq!(result["data"].as_str().unwrap().len(), 2048);
-    assert_eq!(tool.metadata["truncated"].as_bool(), Some(false));
+    assert!(!tool.metadata.truncated());
 }
 
 #[test]
@@ -298,11 +270,11 @@ fn ts_025_non_exempt_large_result_is_truncated() {
         .messages
         .iter()
         .rev()
-        .find(|m| m.role == AgentRole::Tool && m.metadata["call_id"] == "call-lookup")
+        .find(|m| m.role == AgentRole::Tool && m.metadata.call_id() == Some("call-lookup"))
         .unwrap();
 
     assert!(tool.content.contains("truncated"));
-    assert_eq!(tool.metadata["truncated"].as_bool(), Some(true));
+    assert!(tool.metadata.truncated());
 }
 
 #[test]
@@ -317,7 +289,7 @@ fn ts_026_micro_compaction_preserves_configured_tool() {
         ..AgentConfig::default()
     };
 
-    let outcome = MicroCompactionTier::default().apply(session, &config, &compaction_ctx());
+    let outcome = MicroCompactionTier.apply(session, &config, &compaction_ctx());
 
     assert!(matches!(outcome, CompactionOutcome::NotApplicable));
 }
@@ -331,7 +303,11 @@ fn ts_029_custom_artifact_squash_collapses_configured_append_loop() {
                 role: AgentRole::Assistant,
                 content: r#"call:write_doc {"docId":"doc-1","chunks":[{"text":"Part 1"}]}"#
                     .to_string(),
-                metadata: json!({"raw_tool_calls":[{"name":"write_doc"}]}),
+                metadata: MessageMeta::new().with_raw_tool_calls(vec![RawToolCall {
+                    id: None,
+                    name: "write_doc".into(),
+                    arguments_json: "{}".into(),
+                }]),
             },
             tool_msg("t1", "write_doc", r#"{"status":"success","chunkCount":1}"#),
             AgentMessage {
@@ -339,7 +315,11 @@ fn ts_029_custom_artifact_squash_collapses_configured_append_loop() {
                 role: AgentRole::Assistant,
                 content: r#"call:write_doc {"docId":"doc-1","chunks":[{"text":"Part 2"}]}"#
                     .to_string(),
-                metadata: json!({"raw_tool_calls":[{"name":"write_doc"}]}),
+                metadata: MessageMeta::new().with_raw_tool_calls(vec![RawToolCall {
+                    id: None,
+                    name: "write_doc".into(),
+                    arguments_json: "{}".into(),
+                }]),
             },
             tool_msg("t2", "write_doc", r#"{"status":"success","chunkCount":2}"#),
         ],
@@ -350,7 +330,7 @@ fn ts_029_custom_artifact_squash_collapses_configured_append_loop() {
         ..AgentConfig::default()
     };
 
-    match ArtifactSquashCompactionTier::default().apply(session, &config, &compaction_ctx()) {
+    match ArtifactSquashCompactionTier.apply(session, &config, &compaction_ctx()) {
         CompactionOutcome::Applied(applied, _) => {
             assert!(applied.messages.iter().any(|m| {
                 m.role == AgentRole::System
@@ -412,7 +392,11 @@ fn ts_034_hard_coded_artifact_squash_misses_custom_append_tool() {
                 role: AgentRole::Assistant,
                 content: r#"call:write_doc {"docId":"doc-1","chunks":[{"text":"Only block"}]}"#
                     .to_string(),
-                metadata: json!({"raw_tool_calls":[{"name":"write_doc"}]}),
+                metadata: MessageMeta::new().with_raw_tool_calls(vec![RawToolCall {
+                    id: None,
+                    name: "write_doc".into(),
+                    arguments_json: "{}".into(),
+                }]),
             },
             tool_msg("t1", "write_doc", r#"{"status":"success","chunkCount":1}"#),
         ],
@@ -423,7 +407,7 @@ fn ts_034_hard_coded_artifact_squash_misses_custom_append_tool() {
         ..AgentConfig::default()
     };
 
-    match ArtifactSquashCompactionTier::default().apply(session, &config, &compaction_ctx()) {
+    match ArtifactSquashCompactionTier.apply(session, &config, &compaction_ctx()) {
         CompactionOutcome::Applied(applied, _) => {
             assert!(applied.messages.iter().any(|m| {
                 m.role == AgentRole::System

@@ -7,11 +7,17 @@ use agent_core::canonicalize::{
     canonicalize_raw_arguments_with_semantics, canonicalize_tool_call_with_semantics,
     CanonicalizeToolCallOutcome, ToolCallCanonicalizeMode,
 };
-use agent_core::catalog::ToolCatalog;
+use agent_core::catalog::{ToolCatalog, ToolSpec};
 use agent_core::repair::{RepairOutcome, ToolRepairPipeline};
+use agent_core::tool_name::ToolName;
 use agent_core::tool_parse::coerce_provider_arguments_with_semantics;
 use agent_core::tool_semantics::ToolSemanticsConfig;
 use agent_core::turn_io::RawToolCall;
+
+fn tn(name: &str) -> ToolName {
+    ToolName::new(name).expect("test tool name must be valid")
+}
+use agent_core::tool_call_format::ToolCallFormat;
 use serde_json::Value;
 use support::enclave_test_semantics::{
     enclave_test_catalog, enclave_test_semantics, parse_enclave_tool_calls,
@@ -45,7 +51,7 @@ fn assert_blocks_array(arguments_json: &str, expected_text: &str, scenario: &str
 fn faal_cp_01_stringified_blocks_become_array() {
     let (catalog, semantics) = enclave_env();
     let result = canonicalize_raw_arguments_with_semantics(
-        "append_blocks",
+        &tn("append_blocks"),
         r#"{"artifactId":"art-cp-1","blocks":"[{\"type\":\"paragraph\",\"text\":\"Hello\"}]","isComplete":false}"#,
         &catalog,
         &semantics,
@@ -101,7 +107,8 @@ fn faal_cp_02_provider_ingress_allows_unknown_execution_rejects() {
 fn faal_cp_03_provider_ingress_matches_execution_strict_arguments() {
     let (catalog, semantics) = enclave_env();
     let args = r#"{"artifactId":"art-parity-1","blocks":"[{\"type\":\"paragraph\",\"text\":\"Hi\"}]","isComplete":true}"#;
-    let ingress = coerce_provider_arguments_with_semantics("append_blocks", args, &catalog, &semantics);
+    let ingress =
+        coerce_provider_arguments_with_semantics("append_blocks", args, &catalog, &semantics);
     let (strict, _) = canonicalize_tool_call_with_semantics(
         &append_blocks_raw(args),
         &catalog,
@@ -126,7 +133,7 @@ fn faal_cp_03_provider_ingress_matches_execution_strict_arguments() {
 fn faal_cp_04_double_canonicalize_is_stable() {
     let (catalog, semantics) = enclave_env();
     let first = canonicalize_raw_arguments_with_semantics(
-        "append_blocks",
+        &tn("append_blocks"),
         r#"{"artifactId":"art-cp-4","blocks":"[{\"type\":\"paragraph\",\"text\":\"Stable\"}]","isComplete":false}"#,
         &catalog,
         &semantics,
@@ -137,7 +144,7 @@ fn faal_cp_04_double_canonicalize_is_stable() {
     let value = first.value;
 
     let second = canonicalize_raw_arguments_with_semantics(
-        "append_blocks",
+        &tn("append_blocks"),
         &serde_json::to_string(&value).expect("FAAL-CP-04 value json"),
         &catalog,
         &semantics,
@@ -224,15 +231,84 @@ fn faal_rc_03_bad_ingress_arguments_are_still_rejected_at_execution() {
 }
 
 #[test]
+fn frg14_slice1_no_shape_passthrough_preserves_extra_fields() {
+    let mut semantics = ToolSemanticsConfig::agnostic();
+    semantics.catalog.tools = vec![
+        ToolSpec {
+            name: tn("web_search"),
+            aliases: Vec::new(),
+            reproducible: true,
+            schema_hint: None,
+        },
+        ToolSpec {
+            name: tn("web_extract"),
+            aliases: Vec::new(),
+            reproducible: true,
+            schema_hint: None,
+        },
+    ];
+    assert!(
+        semantics.canonical_shapes.is_empty(),
+        "FRG14-SLICE1 test requires no canonical_shapes"
+    );
+    let catalog = ToolCatalog::from_semantics(&semantics).expect("FRG14-SLICE1 catalog");
+
+    let search = canonicalize_raw_arguments_with_semantics(
+        &tn("web_search"),
+        r#"{"query":"x","extra":1}"#,
+        &catalog,
+        &semantics,
+        ToolCallCanonicalizeMode::ProviderIngress,
+    )
+    .expect("FRG14-SLICE1 web_search canonicalize");
+    let search_value: Value =
+        serde_json::from_str(&search.arguments_json).expect("FRG14-SLICE1 search JSON");
+    assert_eq!(search_value["query"], "x", "FRG14-SLICE1 search query");
+    assert_eq!(
+        search_value["extra"], 1,
+        "FRG14-SLICE1 search extra preserved"
+    );
+
+    let extract = canonicalize_raw_arguments_with_semantics(
+        &tn("web_extract"),
+        r#"{"urls":["u"],"extra":true}"#,
+        &catalog,
+        &semantics,
+        ToolCallCanonicalizeMode::ProviderIngress,
+    )
+    .expect("FRG14-SLICE1 web_extract canonicalize");
+    let extract_value: Value =
+        serde_json::from_str(&extract.arguments_json).expect("FRG14-SLICE1 extract JSON");
+    assert_eq!(
+        extract_value["urls"],
+        serde_json::json!(["u"]),
+        "FRG14-SLICE1 extract urls"
+    );
+    assert_eq!(
+        extract_value["extra"], true,
+        "FRG14-SLICE1 extract extra preserved"
+    );
+    assert!(
+        extract_value.get("extract_depth").is_none(),
+        "FRG14-SLICE1 no injected extract_depth"
+    );
+    assert!(
+        extract_value.get("format").is_none(),
+        "FRG14-SLICE1 no injected format"
+    );
+}
+
+#[test]
 fn faal_md_01_repair_provider_and_parse_paths_all_emit_array_blocks() {
     let (catalog, semantics) = enclave_env();
     let args = r#"{"artifactId":"art-md-1","blocks":"[{\"type\":\"paragraph\",\"text\":\"Parity\"}]","isComplete":false}"#;
-    let ingress = coerce_provider_arguments_with_semantics("append_blocks", args, &catalog, &semantics);
+    let ingress =
+        coerce_provider_arguments_with_semantics("append_blocks", args, &catalog, &semantics);
     let (repair, _) =
         ToolRepairPipeline::repair_with_semantics(&append_blocks_raw(args), &catalog, &semantics);
     let raw_text =
         format!(r#"<tool_call>{{"name":"append_blocks","arguments":{args}}}</tool_call>"#,);
-    let parsed = parse_enclave_tool_calls(&raw_text);
+    let parsed = parse_enclave_tool_calls(&raw_text, ToolCallFormat::XmlToolCall);
 
     assert_blocks_array(&ingress.arguments_json, "Parity", "FAAL-MD-01 ingress");
     match repair {

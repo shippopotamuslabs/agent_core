@@ -1,16 +1,21 @@
 use crate::message::AgentMessage;
 use crate::sidecar_builder::ProviderContextSnapshot;
+use crate::tool_schema::{entries_json, SchemaEntry};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelRequest {
     pub session_messages: Vec<AgentMessage>,
     pub system_prompt: String,
-    /// Raw JSON blob of the tool schemas in provider-specific format.
-    /// Engine passes through opaquely; transport assembles it.
-    pub tools_schema_json: String,
+    /// Active tool schemas in parsed form (ENC-289). Serialize to JSON only
+    /// at the FFI/provider edge via [`ModelRequest::tools_schema_json`].
+    pub tool_schemas: Vec<SchemaEntry>,
+    /// Rendered runtime tools in parsed form (ENC-297 D6: renamed — it
+    /// renders the active channel through the runtime gates, not a catalog).
+    /// Serialize to JSON only at
+    /// the edge via [`ModelRequest::rendered_runtime_tools_json`].
     #[serde(default)]
-    pub rendered_tool_catalog_json: String,
+    pub rendered_runtime_tools: Vec<SchemaEntry>,
     pub allow_tool_call: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub context_references: Vec<crate::context_store::ContextReference>,
@@ -38,13 +43,25 @@ pub struct ModelRequest {
     pub model_retry_attempt: Option<u32>,
 }
 
+impl ModelRequest {
+    /// Edge serialization of the active tool schemas (provider/FFI format).
+    pub fn tools_schema_json(&self) -> String {
+        entries_json(&self.tool_schemas)
+    }
+
+    /// Edge serialization of the rendered runtime tools.
+    pub fn rendered_runtime_tools_json(&self) -> String {
+        entries_json(&self.rendered_runtime_tools)
+    }
+}
+
 impl Default for ModelRequest {
     fn default() -> Self {
         Self {
             session_messages: vec![],
             system_prompt: String::new(),
-            tools_schema_json: "[]".into(),
-            rendered_tool_catalog_json: String::new(),
+            tool_schemas: Vec::new(),
+            rendered_runtime_tools: Vec::new(),
             allow_tool_call: true,
             context_references: vec![],
             state_ledger: None,
@@ -137,13 +154,14 @@ pub struct SummaryResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::message::MessageMeta;
 
     fn make_message(id: &str) -> AgentMessage {
         AgentMessage {
             id: id.into(),
             role: crate::message::AgentRole::User,
             content: "test".into(),
-            metadata: serde_json::Value::Null,
+            metadata: MessageMeta::new(),
         }
     }
 
@@ -212,8 +230,8 @@ mod tests {
         let req = ModelRequest {
             session_messages: vec![make_message("m1")],
             system_prompt: "You are helpful.".into(),
-            tools_schema_json: "[]".into(),
-            rendered_tool_catalog_json: "[]".into(),
+            tool_schemas: Vec::new(),
+            rendered_runtime_tools: Vec::new(),
             allow_tool_call: true,
             context_references: vec![],
             state_ledger: None,
@@ -231,6 +249,8 @@ mod tests {
         let back: ModelRequest = serde_json::from_str(&json).unwrap();
         assert!(back.allow_tool_call);
         assert_eq!(back.session_messages.len(), 1);
+        assert_eq!(back.tools_schema_json(), "[]");
+        assert_eq!(back.rendered_runtime_tools_json(), "[]");
     }
 
     #[test]

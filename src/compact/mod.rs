@@ -18,6 +18,8 @@ pub use summary::{apply_summary_result, SummaryCompactionTier, SUMMARY_INSTRUCTI
 pub use text_truncate::TextTruncateCompactionTier;
 pub use tool_spill::ToolSpillCompactionTier;
 
+use serde::{Deserialize, Serialize};
+
 use crate::budget::{PromptBudgetParts, TokenLedger};
 
 use crate::events::{
@@ -27,7 +29,7 @@ use crate::session::{AgentConfig, AgentSession, SessionCapabilities};
 use crate::turn_io::SummaryRequest;
 
 /// Context passed to every compaction tier on each pipeline run.
-#[derive(Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompactionContext {
     /// Provider name for `AgentConfig.token_correction` lookup (e.g. `"anthropic"`).
     pub provider: String,
@@ -53,6 +55,25 @@ pub fn estimate_session_pressure(
     config: &AgentConfig,
     ctx: &CompactionContext,
 ) -> crate::session::Pressure {
+    estimate_session_pressure_with(
+        crate::token_counter::default_counter(),
+        session,
+        config,
+        ctx,
+    )
+}
+
+/// [`estimate_session_pressure`] counted with an explicit [`TokenCounter`]
+/// instead of the process default (ENC-292 port). Lives here, next to
+/// [`CompactionContext`], rather than in the token-counting port: the port
+/// stays a leaf depending only on its tokenizer, and the high-level types
+/// (session, config, budget parts) stay on the domain side of it.
+pub fn estimate_session_pressure_with(
+    counter: &dyn crate::token_counter::TokenCounter,
+    session: &AgentSession,
+    config: &AgentConfig,
+    ctx: &CompactionContext,
+) -> crate::session::Pressure {
     let parts = PromptBudgetParts {
         provider: &ctx.provider,
         context_window_tokens: ctx.context_window_tokens,
@@ -64,10 +85,13 @@ pub fn estimate_session_pressure(
             &ctx.context_sidecars_estimate
         },
     };
-    TokenLedger::estimate(session, config, &parts)
+    TokenLedger::estimate_with(counter, session, config, &parts)
 }
 
 /// Result of a single compaction tier (or whole pipeline) run.
+// large_enum_variant: variants carry owned sessions by value so the engine can
+// continue without cloning; boxing would ripple through every tier signature.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum CompactionOutcome {
     /// Tier ran successfully and session was compacted.
@@ -107,10 +131,10 @@ pub trait CompactionTier: Send + Sync {
 /// Locked tier order: Micro → ArtifactSquash → Summary → FIFO.
 pub fn default_compaction_pipeline() -> CompactionPipeline {
     CompactionPipeline::new(vec![
-        Box::new(MicroCompactionTier::default()),
-        Box::new(ArtifactSquashCompactionTier::default()),
-        Box::new(SummaryCompactionTier::default()),
-        Box::new(FifoCompactionTier::default()),
+        Box::new(MicroCompactionTier),
+        Box::new(ArtifactSquashCompactionTier),
+        Box::new(SummaryCompactionTier),
+        Box::new(FifoCompactionTier),
     ])
 }
 
@@ -118,27 +142,23 @@ pub fn compaction_pipeline_for_plan(plan: &policy::CompactionPlan) -> Compaction
     let tiers = plan
         .ordered_tiers
         .iter()
-        .filter_map(|tier| match tier {
-            CompactionTierKind::Micro => {
-                Some(Box::new(MicroCompactionTier::default()) as Box<dyn CompactionTier>)
-            }
+        .map(|tier| match tier {
+            CompactionTierKind::Micro => Box::new(MicroCompactionTier) as Box<dyn CompactionTier>,
             CompactionTierKind::ArtifactSquash => {
-                Some(Box::new(ArtifactSquashCompactionTier::default()) as Box<dyn CompactionTier>)
+                Box::new(ArtifactSquashCompactionTier) as Box<dyn CompactionTier>
             }
             CompactionTierKind::Summary => {
-                Some(Box::new(SummaryCompactionTier::default()) as Box<dyn CompactionTier>)
+                Box::new(SummaryCompactionTier) as Box<dyn CompactionTier>
             }
-            CompactionTierKind::Fifo => {
-                Some(Box::new(FifoCompactionTier::default()) as Box<dyn CompactionTier>)
-            }
+            CompactionTierKind::Fifo => Box::new(FifoCompactionTier) as Box<dyn CompactionTier>,
             CompactionTierKind::ToolSpill => {
-                Some(Box::new(ToolSpillCompactionTier) as Box<dyn CompactionTier>)
+                Box::new(ToolSpillCompactionTier) as Box<dyn CompactionTier>
             }
             CompactionTierKind::HistorySnapshot => {
-                Some(Box::new(HistorySnapshotCompactionTier) as Box<dyn CompactionTier>)
+                Box::new(HistorySnapshotCompactionTier) as Box<dyn CompactionTier>
             }
             CompactionTierKind::TextTruncate => {
-                Some(Box::new(TextTruncateCompactionTier::default()) as Box<dyn CompactionTier>)
+                Box::new(TextTruncateCompactionTier) as Box<dyn CompactionTier>
             }
         })
         .collect();

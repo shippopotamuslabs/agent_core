@@ -1,43 +1,27 @@
 //! Full projected prompt budget and text-truncation integration tests.
 
+use agent_core::action::AgentAction;
 use agent_core::budget::{
     effective_hard_prompt_ceiling_tokens, exceeds_hard_prompt_ceiling, PromptBudgetParts,
     TokenLedger,
 };
 use agent_core::compact::{
-    estimate_session_pressure, policy::build_compaction_plan, text_truncate::TextTruncateCompactionTier,
-    CompactionContext, CompactionOutcome, CompactionTier as CompactionTierTrait,
+    estimate_session_pressure, policy::build_compaction_plan,
+    text_truncate::TextTruncateCompactionTier, CompactionContext, CompactionOutcome,
+    CompactionTier as CompactionTierTrait,
 };
-use agent_core::action::AgentAction;
 use agent_core::engine::{AgentEngine, SessionIoParams};
-use agent_core::events::{AgentError, CompactionTier, CompactionTrigger};
-use agent_core::host::{AgentToolExecutor, AgentTransport, NoOpSummarizer};
-use agent_core::message::{AgentMessage, AgentRole, ToolCallRecord, ToolResultRecord};
+use agent_core::events::{CompactionTier, CompactionTrigger};
+use agent_core::message::{AgentMessage, AgentRole, MessageMeta};
 use agent_core::policy::{resolve_context_policy, ContextPolicyTier};
 use agent_core::session::{AgentConfig, AgentSession, SessionCapabilities};
-use agent_core::turn_io::{ModelRequest, ModelResponse};
-use std::sync::Arc;
-
-struct PanicTransport;
-impl AgentTransport for PanicTransport {
-    fn complete_model_turn(&self, _: ModelRequest) -> Result<ModelResponse, AgentError> {
-        panic!("unexpected model call")
-    }
-}
-
-struct PanicExec;
-impl AgentToolExecutor for PanicExec {
-    fn execute_tools(&self, _: Vec<ToolCallRecord>) -> Result<Vec<ToolResultRecord>, AgentError> {
-        panic!("unexpected tool execution")
-    }
-}
 
 fn msg(id: &str, role: AgentRole, content: &str) -> AgentMessage {
     AgentMessage {
         id: id.into(),
         role,
         content: content.into(),
-        metadata: serde_json::Value::Null,
+        metadata: MessageMeta::new(),
     }
 }
 
@@ -52,7 +36,14 @@ fn fixed_kv_plan_includes_text_truncate_after_fifo() {
     };
     let cfg = AgentConfig::for_policy_tier(ContextPolicyTier::FixedKv);
     let policy = resolve_context_policy(&cfg, &caps, "LLAMA", 4096);
-    let plan = build_compaction_plan(&cfg, &caps, &policy, CompactionTrigger::Preflight, 4096, false);
+    let plan = build_compaction_plan(
+        &cfg,
+        &caps,
+        &policy,
+        CompactionTrigger::Preflight,
+        4096,
+        false,
+    );
     assert!(plan.ordered_tiers.contains(&CompactionTier::Fifo));
     assert!(plan.ordered_tiers.contains(&CompactionTier::TextTruncate));
     assert_eq!(
@@ -73,29 +64,21 @@ fn kv_fixed_preflight_compacts_large_system_prompt_before_call_model() {
     };
     let system = "# ABOUT\n".to_string() + &"detail ".repeat(1_500);
     let history = "history ".repeat(500);
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(PanicExec),
-        Arc::new(NoOpSummarizer),
-    );
-    let handle = eng.create_session(
-        vec![
-            msg("u1", AgentRole::User, &history),
-            msg("a1", AgentRole::Assistant, &history),
-            msg("u2", AgentRole::User, "latest question"),
-        ],
-        cfg,
-        caps,
-        serde_json::Value::Null,
-        SessionIoParams {
-            provider: "LLAMA".into(),
-            context_window_tokens: 4096,
-            tools_schema_json: "[]".into(),
-            tool_catalog_json: "[]".into(),
-            tool_schema_registry_json: "[]".into(),
-            system_prompt: system,
-        },
-    );
+    let eng = AgentEngine::new();
+    let handle = eng
+        .create_session(
+            vec![
+                msg("u1", AgentRole::User, &history),
+                msg("a1", AgentRole::Assistant, &history),
+                msg("u2", AgentRole::User, "latest question"),
+            ],
+            cfg,
+            caps,
+            serde_json::Value::Null,
+            SessionIoParams::new("LLAMA".into(), 4096, "[]".into(), system)
+                .expect("valid test io params"),
+        )
+        .expect("valid config creates session");
 
     let before = eng.drain_events(&handle);
     let _ = before;
@@ -105,7 +88,7 @@ fn kv_fixed_preflight_compacts_large_system_prompt_before_call_model() {
             let ctx = CompactionContext {
                 provider: "LLAMA".into(),
                 context_window_tokens: 4096,
-                tools_schema_json: req.tools_schema_json.clone(),
+                tools_schema_json: req.tools_schema_json(),
                 system_prompt: req.system_prompt.clone(),
                 context_sidecars_estimate: String::new(),
                 capabilities: SessionCapabilities {
@@ -132,7 +115,6 @@ fn kv_fixed_preflight_compacts_large_system_prompt_before_call_model() {
         }
         other => panic!("expected CallModel after compaction, got {other:?}"),
     }
-
 }
 
 #[test]
@@ -183,7 +165,10 @@ fn text_truncate_shrinks_truncatable_messages_when_over_hard_ceiling() {
 #[test]
 fn hosted_plan_counts_system_prompt_in_pressure() {
     let cfg = AgentConfig::for_policy_tier(ContextPolicyTier::HostedMutable);
-    let session = AgentSession::new(vec![msg("u1", AgentRole::User, "short")], serde_json::Value::Null);
+    let session = AgentSession::new(
+        vec![msg("u1", AgentRole::User, "short")],
+        serde_json::Value::Null,
+    );
     let messages_only_parts = PromptBudgetParts {
         provider: "anthropic",
         context_window_tokens: 200_000,

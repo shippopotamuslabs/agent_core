@@ -1,7 +1,5 @@
-use once_cell::sync::Lazy;
-use tiktoken_rs::CoreBPE;
-
 use crate::session::{AgentConfig, AgentSession, Pressure, SessionCapabilities};
+use crate::token_counter::{default_counter, TokenCounter};
 
 /// Approximate bytes per token for local budget conversion.
 pub(crate) const AVG_BYTES_PER_TOKEN: usize = 4;
@@ -18,11 +16,15 @@ const CHAT_TEMPLATE_ASSISTANT_PRIMER_TOKENS: u32 = 4;
 /// Extra ChatML markers used by the on-device Llama JNI path.
 const CHATML_EXTRA_OVERHEAD_TOKENS: u32 = 6;
 
-static ENCODER: Lazy<CoreBPE> =
-    Lazy::new(|| tiktoken_rs::cl100k_base().expect("tiktoken cl100k_base failed to load"));
-
+/// Token count via the process-default counter ([`crate::token_counter`]).
+/// Identical to the pre-ENC-292 direct `tiktoken` call.
 pub(crate) fn count_tokens(text: &str) -> u32 {
-    ENCODER.encode_with_special_tokens(text).len() as u32
+    default_counter().count_tokens(text)
+}
+
+/// Token count via an explicit host-supplied [`TokenCounter`] (ENC-292 port).
+pub fn count_tokens_with(counter: &dyn TokenCounter, text: &str) -> u32 {
+    counter.count_tokens(text)
 }
 
 pub(crate) fn apply_correction(raw_tokens: u32, provider: &str, config: &AgentConfig) -> u32 {
@@ -34,17 +36,12 @@ pub(crate) fn apply_correction(raw_tokens: u32, provider: &str, config: &AgentCo
     (raw_tokens as f32 * factor).round() as u32
 }
 
-fn count_session_tokens(session: &AgentSession) -> u32 {
+fn count_session_tokens_with(counter: &dyn TokenCounter, session: &AgentSession) -> u32 {
     session
         .messages
         .iter()
-        .filter(|m| {
-            !m.metadata
-                .get("superseded")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-        })
-        .map(|m| count_tokens(&m.content))
+        .filter(|m| !m.metadata.is_superseded())
+        .map(|m| count_tokens_with(counter, &m.content))
         .sum()
 }
 
@@ -52,12 +49,7 @@ fn active_message_count(session: &AgentSession) -> usize {
     session
         .messages
         .iter()
-        .filter(|m| {
-            !m.metadata
-                .get("superseded")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-        })
+        .filter(|m| !m.metadata.is_superseded())
         .count()
 }
 
@@ -90,12 +82,9 @@ impl<'a> PromptBudgetParts<'a> {
 ///
 /// Uses the per-call sidecar byte budget (not multiplied) so short sessions are not
 /// penalized with a triple sidecar reserve before any long-loop state exists.
-pub fn estimate_context_sidecar_tokens(
-    config: &AgentConfig,
-    context_window_tokens: u32,
-) -> u32 {
-    let payload_tokens = (config.long_loop.sidecar_byte_budget_per_call / AVG_BYTES_PER_TOKEN)
-        .max(1) as u32;
+pub fn estimate_context_sidecar_tokens(config: &AgentConfig, context_window_tokens: u32) -> u32 {
+    let payload_tokens =
+        (config.long_loop.sidecar_byte_budget_per_call / AVG_BYTES_PER_TOKEN).max(1) as u32;
     let raw = CONTEXT_SIDECAR_WRAPPER_TOKENS.saturating_add(payload_tokens);
     if context_window_tokens == 0 {
         return raw;
@@ -143,14 +132,26 @@ impl TokenLedger {
         config: &AgentConfig,
         parts: &PromptBudgetParts<'_>,
     ) -> Pressure {
-        let message_tokens = count_session_tokens(session);
-        let system_tokens = count_tokens(parts.system_prompt);
+        Self::estimate_with(default_counter(), session, config, parts)
+    }
+
+    /// [`estimate`](Self::estimate) counted with an explicit host-supplied
+    /// [`TokenCounter`] (ENC-292 port). Identical to [`estimate`](Self::estimate)
+    /// when passed [`crate::token_counter::default_counter`].
+    pub fn estimate_with(
+        counter: &dyn TokenCounter,
+        session: &AgentSession,
+        config: &AgentConfig,
+        parts: &PromptBudgetParts<'_>,
+    ) -> Pressure {
+        let message_tokens = count_session_tokens_with(counter, session);
+        let system_tokens = count_tokens_with(counter, parts.system_prompt);
         let sidecar_tokens = if parts.context_sidecars.is_empty() {
             estimate_context_sidecar_tokens(config, parts.context_window_tokens)
         } else {
-            count_tokens(parts.context_sidecars)
+            count_tokens_with(counter, parts.context_sidecars)
         };
-        let schema_tokens = count_tokens(parts.tools_schema_json);
+        let schema_tokens = count_tokens_with(counter, parts.tools_schema_json);
         let template_tokens =
             estimate_chat_template_overhead_tokens(parts.provider, active_message_count(session));
 
@@ -351,7 +352,7 @@ pub fn effective_tool_result_budget_for_window(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::message::{AgentMessage, AgentRole};
+    use crate::message::{AgentMessage, AgentRole, MessageMeta};
     use crate::policy::ContextPolicyTier;
     use crate::session::{AgentConfig, AgentSession, SessionCapabilities};
 
@@ -363,7 +364,7 @@ mod tests {
                 id: format!("m{i}"),
                 role: AgentRole::User,
                 content: t.to_string(),
-                metadata: serde_json::Value::Null,
+                metadata: MessageMeta::new(),
             })
             .collect();
         AgentSession::new(messages, serde_json::Value::Null)
@@ -502,16 +503,9 @@ mod tests {
     fn estimate_llama_provider_adds_chatml_overhead() {
         let session = make_session(&["hello"]);
         let config = AgentConfig::default();
-        let hosted = TokenLedger::estimate(
-            &session,
-            &config,
-            &parts("anthropic", 4096, "[]", "", ""),
-        );
-        let llama = TokenLedger::estimate(
-            &session,
-            &config,
-            &parts("LLAMA", 4096, "[]", "", ""),
-        );
+        let hosted =
+            TokenLedger::estimate(&session, &config, &parts("anthropic", 4096, "[]", "", ""));
+        let llama = TokenLedger::estimate(&session, &config, &parts("LLAMA", 4096, "[]", "", ""));
         assert!(llama.total_tokens > hosted.total_tokens);
     }
 
@@ -531,11 +525,7 @@ mod tests {
     fn estimate_usable_prompt_matches_hard_ceiling_without_double_subtracting_tools() {
         let session = make_session(&[]);
         let config = AgentConfig::default();
-        let p = TokenLedger::estimate(
-            &session,
-            &config,
-            &parts("anthropic", 10_000, "[]", "", ""),
-        );
+        let p = TokenLedger::estimate(&session, &config, &parts("anthropic", 10_000, "[]", "", ""));
         let expected = effective_hard_prompt_ceiling_tokens(&config, 10_000);
         assert_eq!(p.usable_prompt_tokens, expected);
     }
@@ -576,11 +566,7 @@ mod tests {
     fn estimate_zero_context_window_ratio_is_zero() {
         let session = make_session(&[]);
         let config = AgentConfig::default();
-        let p = TokenLedger::estimate(
-            &session,
-            &config,
-            &parts("anthropic", 0, "[]", "", ""),
-        );
+        let p = TokenLedger::estimate(&session, &config, &parts("anthropic", 0, "[]", "", ""));
         assert_eq!(p.ratio, 0.0);
     }
 
@@ -589,11 +575,8 @@ mod tests {
         let config = AgentConfig::for_policy_tier(ContextPolicyTier::FixedKv);
         let system = "word ".repeat(2_500);
         let session = make_session(&["short user question"]);
-        let pressure = TokenLedger::estimate(
-            &session,
-            &config,
-            &parts("LLAMA", 4096, "[]", &system, ""),
-        );
+        let pressure =
+            TokenLedger::estimate(&session, &config, &parts("LLAMA", 4096, "[]", &system, ""));
         assert!(exceeds_hard_prompt_ceiling(&pressure));
     }
 

@@ -1,29 +1,12 @@
 //! TDD Red — context policy resolution tests (S20, S21, S22, E8, E10).
 
-use std::sync::Arc;
-
 use agent_core::action::AgentAction;
 use agent_core::compact::policy::build_compaction_plan;
 use agent_core::engine::{AgentEngine, SessionIoParams};
-use agent_core::events::{AgentError, CompactionTier, CompactionTrigger};
-use agent_core::host::{AgentToolExecutor, AgentTransport, NoOpSummarizer};
-use agent_core::message::{AgentMessage, AgentRole, ToolCallRecord, ToolResultRecord};
+use agent_core::events::{CompactionTier, CompactionTrigger};
+use agent_core::message::{AgentMessage, AgentRole, MessageMeta};
 use agent_core::policy::{resolve_context_policy, ContextPolicyTier};
 use agent_core::session::{AgentConfig, SessionCapabilities};
-use agent_core::turn_io::{ModelRequest, ModelResponse};
-
-struct PanicTransport;
-impl AgentTransport for PanicTransport {
-    fn complete_model_turn(&self, _: ModelRequest) -> Result<ModelResponse, AgentError> {
-        panic!("unused");
-    }
-}
-struct PanicExec;
-impl AgentToolExecutor for PanicExec {
-    fn execute_tools(&self, _: Vec<ToolCallRecord>) -> Result<Vec<ToolResultRecord>, AgentError> {
-        panic!("unused");
-    }
-}
 
 #[test]
 fn s20_hosted_mutable_policy_enables_all_features() {
@@ -72,7 +55,14 @@ fn s22_high_context_raises_thresholds() {
     let cfg = AgentConfig::default();
     let policy = resolve_context_policy(&cfg, &caps, "anthropic", 200_000);
     // High context relaxes preflight threshold to ~0.90 per spec S22.
-    let plan = build_compaction_plan(&cfg, &caps, &policy, CompactionTrigger::Preflight, 200_000, false);
+    let plan = build_compaction_plan(
+        &cfg,
+        &caps,
+        &policy,
+        CompactionTrigger::Preflight,
+        200_000,
+        false,
+    );
     assert!(
         (plan.threshold_ratio - 0.90).abs() < f32::EPSILON,
         "expected preflight threshold ratio 0.90 for high context, got {}",
@@ -81,31 +71,23 @@ fn s22_high_context_raises_thresholds() {
 
     // Spec S22 also requires that a prompt-cache-supported high-context
     // session emits exactly one cache hint covering the stable prefix.
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(PanicExec),
-        Arc::new(NoOpSummarizer),
-    );
+    let eng = AgentEngine::new();
     let stable_prefix = "stable ".repeat(2_500); // ~10k tokens by char/4 heuristic
-    let handle = eng.create_session(
-        vec![AgentMessage {
-            id: "u0".into(),
-            role: AgentRole::User,
-            content: stable_prefix,
-            metadata: serde_json::Value::Null,
-        }],
-        cfg.clone(),
-        caps.clone(),
-        serde_json::Value::Null,
-        SessionIoParams {
-            provider: "anthropic".into(),
-            context_window_tokens: 200_000,
-            tool_catalog_json: "[]".into(),
-            tool_schema_registry_json: "[]".into(),
-            tools_schema_json: "[]".into(),
-            system_prompt: "sys".into(),
-        },
-    );
+    let handle = eng
+        .create_session(
+            vec![AgentMessage {
+                id: "u0".into(),
+                role: AgentRole::User,
+                content: stable_prefix,
+                metadata: MessageMeta::new(),
+            }],
+            cfg.clone(),
+            caps.clone(),
+            serde_json::Value::Null,
+            SessionIoParams::new("anthropic".into(), 200_000, "[]".into(), "sys".into())
+                .expect("valid test io params"),
+        )
+        .expect("valid config creates session");
     match eng.next_action(&handle) {
         AgentAction::CallModel(req) => {
             assert_eq!(
@@ -129,7 +111,14 @@ fn e8_fixed_kv_rejects_history_rewrite_plan() {
     };
     let cfg = AgentConfig::default();
     let policy = resolve_context_policy(&cfg, &caps, "local", 4096);
-    let plan = build_compaction_plan(&cfg, &caps, &policy, CompactionTrigger::Preflight, 4096, false);
+    let plan = build_compaction_plan(
+        &cfg,
+        &caps,
+        &policy,
+        CompactionTrigger::Preflight,
+        4096,
+        false,
+    );
     assert!(
         !plan.ordered_tiers.contains(&CompactionTier::Summary),
         "fixed_kv must not include Summary tier"

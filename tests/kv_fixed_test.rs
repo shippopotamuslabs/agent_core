@@ -1,81 +1,55 @@
 //! Extra kv_fixed assertions (AGENT-047). Run: `cargo test --test kv_fixed_test`
 
-use std::sync::Arc;
-
 use agent_core::engine::{AgentEngine, SessionIoParams};
 use agent_core::events::AgentError;
 use agent_core::events::AgentEvent;
-use agent_core::host::{AgentToolExecutor, AgentTransport};
-use agent_core::message::{AgentMessage, AgentRole, ToolCallRecord, ToolResultRecord};
+use agent_core::message::{AgentMessage, AgentRole, MessageMeta};
 use agent_core::session::{AgentConfig, SessionCapabilities};
-use agent_core::turn_io::{ModelRequest, ModelResponse};
-
-struct PanicTransport;
-impl AgentTransport for PanicTransport {
-    fn complete_model_turn(&self, _: ModelRequest) -> Result<ModelResponse, AgentError> {
-        panic!("unused");
-    }
-}
-
-struct PanicExec;
-impl AgentToolExecutor for PanicExec {
-    fn execute_tools(&self, _: Vec<ToolCallRecord>) -> Result<Vec<ToolResultRecord>, AgentError> {
-        panic!("unused");
-    }
-}
 
 #[test]
 fn kv_fixed_emits_invalidated_non_kv_fixed_does_not_on_same_shape() {
     let big = "hello ".repeat(400);
-    let mk = || {
-        AgentEngine::new(
-            Arc::new(PanicTransport),
-            Arc::new(PanicExec),
-            Arc::new(agent_core::host::NoOpSummarizer),
-        )
-    };
-    let io = || SessionIoParams {
-        provider: "anthropic".into(),
-        context_window_tokens: 256,
-        tool_catalog_json: "[]".into(),
-        tool_schema_registry_json: "[]".into(),
-        tools_schema_json: "[]".into(),
-        system_prompt: "sys".into(),
+    let mk = || AgentEngine::new();
+    let io = || {
+        SessionIoParams::new("anthropic".into(), 256, "[]".into(), "sys".into())
+            .expect("valid test io params")
     };
     let msgs = vec![
         AgentMessage {
             id: "u0".into(),
             role: AgentRole::User,
             content: big.clone(),
-            metadata: serde_json::Value::Null,
+            metadata: MessageMeta::new(),
         },
         AgentMessage {
             id: "a0".into(),
             role: AgentRole::Assistant,
             content: big,
-            metadata: serde_json::Value::Null,
+            metadata: MessageMeta::new(),
         },
         AgentMessage {
             id: "u1".into(),
             role: AgentRole::User,
             content: "tail".into(),
-            metadata: serde_json::Value::Null,
+            metadata: MessageMeta::new(),
         },
     ];
 
     let eng_kv = mk();
-    let h_kv = eng_kv.create_session(
-        msgs.clone(),
-        AgentConfig::default(),
-        SessionCapabilities {
-            summarization_allowed: false,
-            kv_fixed: true,
-            tool_result_budget_tokens: None,
-            ..Default::default()
-        },
-        serde_json::Value::Null,
-        io(),
-    );
+    let h_kv = eng_kv
+        .create_session(
+            msgs.clone(),
+            AgentConfig::default(),
+            SessionCapabilities {
+                summarization_allowed: false,
+                kv_fixed: true,
+                tool_result_budget_tokens: None,
+                ..Default::default()
+            },
+            serde_json::Value::Null,
+            io(),
+        )
+        .expect("valid config creates session");
     let _ = eng_kv.next_action(&h_kv);
     assert!(eng_kv
         .drain_events(&h_kv)
@@ -83,18 +57,20 @@ fn kv_fixed_emits_invalidated_non_kv_fixed_does_not_on_same_shape() {
         .any(|e| matches!(e, AgentEvent::KvCacheInvalidated { .. })));
 
     let eng_plain = mk();
-    let h_plain = eng_plain.create_session(
-        msgs,
-        AgentConfig::default(),
-        SessionCapabilities {
-            summarization_allowed: false,
-            kv_fixed: false,
-            tool_result_budget_tokens: None,
-            ..Default::default()
-        },
-        serde_json::Value::Null,
-        io(),
-    );
+    let h_plain = eng_plain
+        .create_session(
+            msgs,
+            AgentConfig::default(),
+            SessionCapabilities {
+                summarization_allowed: false,
+                kv_fixed: false,
+                tool_result_budget_tokens: None,
+                ..Default::default()
+            },
+            serde_json::Value::Null,
+            io(),
+        )
+        .expect("valid config creates session");
     let _ = eng_plain.next_action(&h_plain);
     assert!(!eng_plain
         .drain_events(&h_plain)
@@ -108,61 +84,53 @@ fn kv_fixed_emits_invalidated_non_kv_fixed_does_not_on_same_shape() {
 #[test]
 fn kv_fixed_without_summarization_oversized_history_resolves_cleanly() {
     let big = "hello ".repeat(600);
-    let eng = AgentEngine::new(
-        Arc::new(PanicTransport),
-        Arc::new(PanicExec),
-        Arc::new(agent_core::host::NoOpSummarizer),
-    );
-    let handle = eng.create_session(
-        vec![
-            AgentMessage {
-                id: "u0".into(),
-                role: AgentRole::User,
-                content: big.clone(),
-                metadata: serde_json::Value::Null,
+    let eng = AgentEngine::new();
+    let handle = eng
+        .create_session(
+            vec![
+                AgentMessage {
+                    id: "u0".into(),
+                    role: AgentRole::User,
+                    content: big.clone(),
+                    metadata: MessageMeta::new(),
+                },
+                AgentMessage {
+                    id: "a0".into(),
+                    role: AgentRole::Assistant,
+                    content: big.clone(),
+                    metadata: MessageMeta::new(),
+                },
+                AgentMessage {
+                    id: "u1".into(),
+                    role: AgentRole::User,
+                    content: big.clone(),
+                    metadata: MessageMeta::new(),
+                },
+                AgentMessage {
+                    id: "a1".into(),
+                    role: AgentRole::Assistant,
+                    content: big,
+                    metadata: MessageMeta::new(),
+                },
+                AgentMessage {
+                    id: "u2".into(),
+                    role: AgentRole::User,
+                    content: "tail".into(),
+                    metadata: MessageMeta::new(),
+                },
+            ],
+            AgentConfig::default(),
+            SessionCapabilities {
+                summarization_allowed: false,
+                kv_fixed: true,
+                context_policy_tier: agent_core::policy::ContextPolicyTier::FixedKv,
+                ..Default::default()
             },
-            AgentMessage {
-                id: "a0".into(),
-                role: AgentRole::Assistant,
-                content: big.clone(),
-                metadata: serde_json::Value::Null,
-            },
-            AgentMessage {
-                id: "u1".into(),
-                role: AgentRole::User,
-                content: big.clone(),
-                metadata: serde_json::Value::Null,
-            },
-            AgentMessage {
-                id: "a1".into(),
-                role: AgentRole::Assistant,
-                content: big,
-                metadata: serde_json::Value::Null,
-            },
-            AgentMessage {
-                id: "u2".into(),
-                role: AgentRole::User,
-                content: "tail".into(),
-                metadata: serde_json::Value::Null,
-            },
-        ],
-        AgentConfig::default(),
-        SessionCapabilities {
-            summarization_allowed: false,
-            kv_fixed: true,
-            context_policy_tier: agent_core::policy::ContextPolicyTier::FixedKv,
-            ..Default::default()
-        },
-        serde_json::Value::Null,
-        SessionIoParams {
-            provider: "llama".into(),
-            context_window_tokens: 512,
-            tool_catalog_json: "[]".into(),
-            tool_schema_registry_json: "[]".into(),
-            tools_schema_json: "[]".into(),
-            system_prompt: "sys".into(),
-        },
-    );
+            serde_json::Value::Null,
+            SessionIoParams::new("llama".into(), 512, "[]".into(), "sys".into())
+                .expect("valid test io params"),
+        )
+        .expect("valid config creates session");
 
     let action = eng.next_action(&handle);
     match action {
