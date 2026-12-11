@@ -772,7 +772,8 @@ fn count_agent_literal_matches(paths: &[PathBuf]) -> usize {
 /// MD-02 — production Kotlin sources do not reference `_agent`.
 ///
 /// Enclave consumer-contract check (ENC-216 territory): it scans the Enclave
-/// repo tree (`feature/inference/src/main`, `core/agent/src/main` relative to
+/// repo tree (`core/infrastructure/inference/src/main`,
+/// `core/infrastructure/agent/src/main` relative to
 /// the crate root's parent). In a standalone checkout of this crate that tree
 /// is absent, so the test skips with a message instead of failing; inside the
 /// Enclave layout it still runs and enforces the contract.
@@ -781,8 +782,8 @@ fn md_02_production_kotlin_sources_do_not_reference_agent() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir.join("../..");
     let paths = [
-        repo_root.join("feature/inference/src/main"),
-        repo_root.join("core/agent/src/main"),
+        repo_root.join("core/infrastructure/inference/src/main"),
+        repo_root.join("core/infrastructure/agent/src/main"),
     ];
 
     let missing: Vec<_> = paths.iter().filter(|p| !p.is_dir()).collect();
