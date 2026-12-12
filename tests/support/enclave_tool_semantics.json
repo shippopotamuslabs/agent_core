@@ -69,7 +69,30 @@
     {
       "tool_name": "append_blocks",
       "ordered_fields": ["artifactId", "blocks", "isComplete"]
-    }
+    },
+    { "tool_name": "tool_discovery_tool", "ordered_fields": ["capability", "limit"] },
+    { "tool_name": "read_context_reference", "ordered_fields": ["reference_id"] },
+    { "tool_name": "attached_image_inspect", "ordered_fields": ["question"] },
+    { "tool_name": "search_chat", "ordered_fields": ["chat_id", "query"] },
+    { "tool_name": "get_message_context", "ordered_fields": ["message_id", "before", "after"] },
+    { "tool_name": "search_current_artifact", "ordered_fields": ["artifactId", "query"] },
+    {
+      "tool_name": "search_x_recent",
+      "ordered_fields": [
+        "keywords", "any_keywords", "exclude_keywords", "phrases", "hashtags", "mentions",
+        "from_user", "to_user", "has_geo", "has_media", "place_country", "has_images",
+        "has_videos", "has_links", "language", "sort_order", "include_replies", "query"
+      ]
+    },
+    { "tool_name": "start_artifact", "ordered_fields": ["title", "author"] },
+    { "tool_name": "manage_memories", "ordered_fields": ["action", "content", "category", "id"] },
+    { "tool_name": "generate_image", "ordered_fields": ["prompt", "aspect_ratio", "quality", "count"] },
+    { "tool_name": "generate_video", "ordered_fields": ["prompt", "aspect_ratio", "quality", "duration", "resolution"] },
+    { "tool_name": "generate_music", "ordered_fields": ["prompt", "duration"] },
+    { "tool_name": "x_get_thread", "ordered_fields": ["tweet_url"] },
+    { "tool_name": "x_trending", "ordered_fields": ["location"] },
+    { "tool_name": "x_user_tweets", "ordered_fields": ["username", "search_text", "next_token", "pagination_source", "max_results"] },
+    { "tool_name": "x_mention_search", "ordered_fields": ["username", "search_text", "next_token"] }
   ],
   "result_policies": [
     {

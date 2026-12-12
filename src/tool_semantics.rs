@@ -246,6 +246,26 @@ impl ToolSemanticsConfig {
         for greedy in &self.greedy_extension_tools {
             check("greedy_extension_tools.tool_name", &greedy.tool_name)?;
         }
+        // ENC-701: partial canonical-shape coverage is a host wiring error.
+        // When a host declares shapes for some catalog tools but not others,
+        // the uncovered tools would silently run with engine-default
+        // argument ordering (the drift ENC-701 eliminates by generating
+        // shapes for every in-scope tool). A host with no shapes at all
+        // (agnostic-style semantics, e.g. the Chomp consumer) is unaffected.
+        if !self.canonical_shapes.is_empty() {
+            let shaped: HashSet<&ToolName> = self
+                .canonical_shapes
+                .iter()
+                .map(|shape| &shape.tool_name)
+                .collect();
+            for spec in catalog.all() {
+                if !shaped.contains(&spec.name) {
+                    return Err(ToolSemanticsError::MissingCanonicalShape {
+                        tool_name: spec.name.as_str().to_string(),
+                    });
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -411,6 +431,12 @@ pub enum ToolSemanticsError {
     UnknownToolReference {
         section: String,
         name: String,
+    },
+    /// A catalog tool has no canonical shape while other catalog tools do
+    /// (ENC-701): partial shape coverage is a host wiring error, never a
+    /// silent engine-default ordering for the uncovered tool.
+    MissingCanonicalShape {
+        tool_name: String,
     },
     InvalidDiscoveryConfig {
         message: String,
