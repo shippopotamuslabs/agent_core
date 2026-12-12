@@ -141,35 +141,55 @@ pub fn other_format_marker_start(text: &str, declared: ToolCallFormat) -> Option
     )
 }
 
+/// Earliest canonical strong marker across every envelope shape (CHOMP-91).
+///
+/// [`ToolCallFormat::Structured`] is never returned: it has no markers.
+/// Spaced and fullwidth DSML are folded, the same way a Dsml-declared scan
+/// folds them. The hit commits the shape. Engine ingest does not call this;
+/// ENC-300 still runs only the host-declared parser.
+pub(crate) fn detect_envelope_marker(text: &str) -> Option<ToolCallFormat> {
+    earliest_marker_hit(text, 0, |_| true, true).map(|(format, _)| format)
+}
+
 /// Core strong-marker scan filtered by `allow`: declared-format callers
 /// pass an equality filter. Spaced-DSML normalization runs only when
 /// `normalize_spaced` is set (ENC-300 m5) — callers set it exactly when the
 /// declared format is [`ToolCallFormat::Dsml`], so other shapes never pay
-/// for (or match through) the DSML-space collapse.
+/// for (or match through) the DSML-space collapse. Format detection is the
+/// exception: it sets the flag so a spaced DSML block is still found.
 fn earliest_marker_start(
     text: &str,
     search_from: usize,
     allow: impl Fn(ToolCallFormat) -> bool,
     normalize_spaced: bool,
 ) -> Option<usize> {
+    earliest_marker_hit(text, search_from, allow, normalize_spaced).map(|(_, start)| start)
+}
+
+fn earliest_marker_hit(
+    text: &str,
+    search_from: usize,
+    allow: impl Fn(ToolCallFormat) -> bool,
+    normalize_spaced: bool,
+) -> Option<(ToolCallFormat, usize)> {
     if search_from >= text.len() {
         return None;
     }
     let search_from = super::gate_state::char_boundary_truncate(text, search_from);
     let slice = &text[search_from..];
     let normalized = normalize_spaced.then(|| normalize_spaced_dsml(slice));
-    let mut best: Option<usize> = None;
+    let mut best: Option<(ToolCallFormat, usize)> = None;
     for (format, regex) in STRONG_TOOL_MARKERS.iter() {
         if !allow(*format) {
             continue;
         }
         if let Some(found) = regex.find(slice) {
-            consider_marker_start(text, search_from + found.start(), &mut best);
+            consider_marker_hit(*format, text, search_from + found.start(), &mut best);
         } else if let Some(normalized) = &normalized {
             if let Some(found) = regex.find(normalized.as_str()) {
                 if let Some(orig_off) = original_offset_for_normalized_offset(slice, found.start())
                 {
-                    consider_marker_start(text, search_from + orig_off, &mut best);
+                    consider_marker_hit(*format, text, search_from + orig_off, &mut best);
                 }
             }
         }
@@ -177,10 +197,15 @@ fn earliest_marker_start(
     best
 }
 
-fn consider_marker_start(text: &str, abs: usize, best: &mut Option<usize>) {
+fn consider_marker_hit(
+    format: ToolCallFormat,
+    text: &str,
+    abs: usize,
+    best: &mut Option<(ToolCallFormat, usize)>,
+) {
     let abs = super::gate_state::char_boundary_truncate(text, abs);
-    if best.map(|b| abs < b).unwrap_or(true) {
-        *best = Some(abs);
+    if best.map(|(_, start)| abs < start).unwrap_or(true) {
+        *best = Some((format, abs));
     }
 }
 

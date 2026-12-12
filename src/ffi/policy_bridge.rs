@@ -108,6 +108,22 @@ pub fn result_json_looks_soft_failure(json: &str) -> bool {
     is_soft_failure_result_json(json)
 }
 
+/// Which envelope shape `raw` is, in one crossing (CHOMP-91).
+///
+/// Tries every non-structured shape with the canonical strong-marker
+/// matchers and returns the earliest hit as
+/// [`FfiToolCallFormat`](super::types::FfiToolCallFormat). `None` is plain
+/// text (no marker), not
+/// [`FfiToolCallFormat::Structured`](super::types::FfiToolCallFormat::Structured).
+///
+/// A hit commits the shape. Pass it to [`parse_tool_calls`]: an unknown
+/// tool fails in that shape and is not probed as another shape.
+/// [`parse_tool_calls`] still runs only the format the caller passes.
+#[uniffi::export]
+pub fn detect_tool_call_format(raw: &str) -> Option<super::types::FfiToolCallFormat> {
+    tool_parse::detect_envelope_format(raw).map(super::types::FfiToolCallFormat::from)
+}
+
 /// Markerless-failure contract (ENC-300 m7, loud by design): only the
 /// declared `tool_call_format`'s parser runs on `raw`. Markerless text (no
 /// markers of the declared shape) is NOT silent success — it fails with a

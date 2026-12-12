@@ -7,13 +7,13 @@ mod result;
 use crate::tool_call_format::ToolCallFormat;
 
 pub use gate_state::{has_tool_marker_at_finish, native_tool_flush_end, ActiveHold, HoldKind};
-pub(crate) use markers::original_offset_for_normalized_offset;
 pub use markers::{
     declared_marker_start, earliest_tentative_trigger_for, last_ambiguous_angle_bracket_for,
     might_be_tool_marker_prefix_for, normalize_spaced_dsml, other_format_marker_start,
     resolve_tentative_hold_for, safe_emit_end, HoldResolution, TentativeKind,
     TOOL_MARKER_HOLDBACK_CHARS,
 };
+pub(crate) use markers::{detect_envelope_marker, original_offset_for_normalized_offset};
 pub use result::{PushResult, StreamGateFinish};
 
 #[derive(Debug, Default)]
