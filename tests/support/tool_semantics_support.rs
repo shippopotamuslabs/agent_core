@@ -119,6 +119,24 @@ pub fn custom_semantics() -> ToolSemanticsConfig {
                 tool_name: tn("memory_search"),
                 ordered_fields: vec!["queries".to_string()],
             },
+            // ENC-701: every catalog tool carries a shape (partial coverage
+            // now fails construction in validate_references).
+            ToolCanonicalShape {
+                tool_name: tn("begin_doc"),
+                ordered_fields: vec!["title".to_string()],
+            },
+            ToolCanonicalShape {
+                tool_name: tn("open_tools"),
+                ordered_fields: vec!["names".to_string()],
+            },
+            ToolCanonicalShape {
+                tool_name: tn("search_web"),
+                ordered_fields: vec!["query".to_string()],
+            },
+            ToolCanonicalShape {
+                tool_name: tn("lookup_memory"),
+                ordered_fields: vec!["query".to_string()],
+            },
         ],
         result_policies: vec![ToolResultPolicy {
             tool_name: tn("write_doc"),

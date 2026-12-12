@@ -532,6 +532,49 @@ mod tests {
     }
 
     #[test]
+    fn build_rejects_catalog_tool_missing_canonical_shape_when_shapes_present() {
+        use crate::tool_semantics::ToolCanonicalShape;
+        let mut semantics = semantics_with(vec![spec("web_search", &[]), spec("read_file", &[])]);
+        semantics.canonical_shapes = vec![ToolCanonicalShape {
+            tool_name: tn("web_search"),
+            ordered_fields: vec!["query".to_string()],
+        }];
+        let error = ToolUniverse::build(schemas(&["web_search", "read_file"]), semantics)
+            .expect_err("catalog tool without a shape must fail build when shapes are present");
+        assert!(matches!(
+            error,
+            ToolSemanticsError::MissingCanonicalShape { ref tool_name } if tool_name == "read_file"
+        ));
+    }
+
+    #[test]
+    fn build_allows_catalog_with_no_canonical_shapes_at_all() {
+        // Agnostic-style hosts (e.g. the Chomp consumer) supply catalog tools
+        // with no shapes; partial coverage is the error, absence is not.
+        let semantics = semantics_with(vec![spec("web_search", &[]), spec("read_file", &[])]);
+        ToolUniverse::build(schemas(&["web_search", "read_file"]), semantics)
+            .expect("shape-less catalog builds");
+    }
+
+    #[test]
+    fn build_allows_fully_shaped_catalog() {
+        use crate::tool_semantics::ToolCanonicalShape;
+        let mut semantics = semantics_with(vec![spec("web_search", &[]), spec("read_file", &[])]);
+        semantics.canonical_shapes = vec![
+            ToolCanonicalShape {
+                tool_name: tn("web_search"),
+                ordered_fields: vec!["query".to_string()],
+            },
+            ToolCanonicalShape {
+                tool_name: tn("read_file"),
+                ordered_fields: vec!["path".to_string()],
+            },
+        ];
+        ToolUniverse::build(schemas(&["web_search", "read_file"]), semantics)
+            .expect("fully shaped catalog builds");
+    }
+
+    #[test]
     fn build_rejects_duplicate_spec_names() {
         let semantics = semantics_with(vec![spec("web_search", &[]), spec("web-search", &[])]);
         let error = ToolUniverse::build(schemas(&["web_search"]), semantics)
