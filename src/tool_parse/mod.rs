@@ -50,6 +50,27 @@ use std::ops::Range;
 /// fallback to another shape).
 pub type EnvelopeFn = fn(&str) -> Result<Vec<ExtractedEnvelope>, EnvelopeError>;
 
+/// Which envelope shape's canonical strong marker appears first in `raw`.
+///
+/// `None` is plain text. That is not [`ToolCallFormat::Structured`]:
+/// Structured is a host declaration that body text is never mined, and this
+/// query does not invent that declaration.
+///
+/// The matchers are the stream-gate strong markers: case-insensitive,
+/// fullwidth pipes, spaced DSML, and spaced `call: name {`. A hit commits
+/// the shape. [`parse_tool_calls_with_semantics`] of that shape is the
+/// parse; an unknown tool name fails there as
+/// [`ToolParseFailureReason::UnknownTool`] with that shape's format hint
+/// and is not retried as another shape. Raw JSON is detected only when the
+/// object is at the start of the text. A `{ "name": ... }` object after
+/// prose is prose unless the host declared [`ToolCallFormat::RawJson`].
+///
+/// Ingest is unchanged. ENC-300 still parses only the format the host
+/// declared for the session.
+pub fn detect_envelope_format(raw: &str) -> Option<ToolCallFormat> {
+    crate::tool_stream_gate::detect_envelope_marker(raw)
+}
+
 /// Resolve the host-declared format to its envelope parser.
 /// `None` for [`ToolCallFormat::Structured`]: structured sessions never mine
 /// body text.
@@ -455,16 +476,21 @@ fn normalize_call_brace_arguments(raw: &str) -> String {
 }
 
 fn extract_bracket_array(raw: &str) -> Result<Vec<ExtractedEnvelope>, EnvelopeError> {
-    let sentinel = "[TOOL_CALLS]";
+    // Same case-insensitive sentinel as the BracketArray strong marker
+    // (`(?is)\[TOOL_CALLS]` in `tool_stream_gate::markers`). The gate already
+    // treats `[tool_calls]` as this shape; a case-sensitive `find` would
+    // reject an envelope the marker scan had committed to.
+    static SENTINEL: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)\[TOOL_CALLS]").unwrap());
     // ENC-300 m2: an absent sentinel is a loud absent-marker error like the
     // other parsers — never a silent parse-from-zero.
-    let Some(start) = raw.find(sentinel) else {
+    let Some(found) = SENTINEL.find(raw) else {
         return Err(malformed(
             Some(EnvelopeFormat::BracketArray),
             "missing BracketArray sentinel",
         ));
     };
-    let after = start + sentinel.len();
+    let start = found.start();
+    let after = found.end();
     let Some(array_start_rel) = raw[after..].find('[') else {
         return Err(malformed(
             Some(EnvelopeFormat::BracketArray),

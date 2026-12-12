@@ -2,9 +2,12 @@
 //!
 //! The host declares one format per session in
 //! [`crate::session::AgentConfig::tool_call_format`]; only the declared
-//! parser ever runs. There is no cross-format sniffing: [`ToolCallFormat::Structured`]
-//! (the default) mines no text at all, and each envelope shape parses only
-//! its own markers. A leaf module by design: both [`crate::tool_parse`] and
+//! parser ever runs on ingest. There is no cross-format fallback inside
+//! the parser: [`ToolCallFormat::Structured`] (the default) mines no text
+//! at all, and each envelope shape parses only its own markers.
+//! [`crate::tool_parse::detect_envelope_format`] reports which shape's
+//! canonical markers are present; that query does not select a parser.
+//! A leaf module by design: both [`crate::tool_parse`] and
 //! [`crate::tool_stream_gate`] depend on this type, so it must not depend on
 //! either of them.
 
