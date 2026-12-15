@@ -150,6 +150,193 @@ impl GuardrailState {
     }
 }
 
+/// Kani proof harnesses for the guardrail invariants (ENC-865).
+///
+/// Adopt-narrowly decision (ENC-865 spike, Dec 2026): Kani is used in this
+/// crate ONLY for integer-shaped invariants like these — pure counter /
+/// cap arithmetic where a proof covers the whole u32 state space instead
+/// of sampled test points. Run them manually or nightly
+/// (`cargo kani -Z stubbing --harness <name>`); they are never a PR gate.
+/// Do NOT extend Kani to String/serde/regex-shaped code (truncate,
+/// envelope parsing, JSON repair, canonicalize): CBMC drowns in symbolic
+/// String/Vec allocation modeling there — the spike's truncate harnesses
+/// never proved even at a 3-char bound on a 6 GB machine — and
+/// fuzzing/proptest buys those bug classes cheaper.
+///
+/// Related documented behavior, found by the same spike: when the byte
+/// budget passed to `truncate_tool_result_json` is smaller than the
+/// truncation note itself (42 bytes), the function returns the full note
+/// and the output exceeds the budget. That is documented behavior
+/// (`out.len() <= max(budget, note_len)`), not a bug fixed here.
+///
+/// Construction note: the harnesses build a fully initialized
+/// `AgentConfig` via `AgentConfig::default()` with the three fields the
+/// guardrail methods read (`max_turns`, `tool_retry_limit`,
+/// `tool_semantics`) overridden symbolically. One stub is required:
+/// `HashMap::new()` inside `AgentConfig::default()` calls
+/// `RandomState::new()`, which reads OS randomness (getrandom /
+/// /dev/urandom) that Kani cannot model — a probe harness proved
+/// `AgentConfig::default()` alone fails verification for exactly that
+/// reason. `stub_random_state_new` replaces it, under Kani only, with a
+/// zeroed `RandomState` (keys 0, 0 — a valid hasher state; the map stays
+/// empty and is never read by the code under verification). Hence the
+/// `-Z stubbing` flag above. The greedy extension list is left empty:
+/// that is the default production shape, and the greedy variant is
+/// deliberately NOT proved here (its spike harness tripped CBMC
+/// harness-construction artifacts, not property failures).
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn stub_random_state_new() -> std::collections::hash_map::RandomState {
+        // Zeroed RandomState is a valid RandomState (keys 0, 0); only the
+        // Kani stub below uses this — production code never sees it.
+        unsafe { std::mem::zeroed() }
+    }
+
+    /// Fully initialized config with symbolic `max_turns` /
+    /// `tool_retry_limit` and an empty greedy list (see module comment).
+    fn symbolic_config() -> AgentConfig {
+        let mut semantics = crate::tool_semantics::ToolSemanticsConfig::agnostic();
+        semantics.greedy_extension_tools = Vec::new();
+        AgentConfig {
+            max_turns: kani::any(),
+            tool_retry_limit: kani::any(),
+            tool_semantics: semantics,
+            ..AgentConfig::default()
+        }
+    }
+
+    fn any_state() -> GuardrailState {
+        GuardrailState {
+            tool_calls_executed: kani::any(),
+            consecutive_soft_failure_turns: kani::any(),
+            consecutive_envelope_parse_failures: kani::any(),
+            consecutive_model_api_failures: kani::any(),
+        }
+    }
+
+    /// Non-greedy-path invariants, proved for EVERY u32 value of all four
+    /// counters, every `max_turns`, and every `tool_retry_limit` (empty
+    /// greedy list, empty name slice — the default production shape):
+    /// the effective cap is exactly `max_turns`; the budget snapshot is
+    /// always consistent (`used` echoes the counter, `limit == max_turns`,
+    /// `remaining == max_turns.saturating_sub(used)`, and its allow flag
+    /// equals `allow_tool_call()`); and each gate, once tripped, forces
+    /// `allow == false`.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::stub(std::collections::hash_map::RandomState::new, stub_random_state_new)]
+    fn guardrail_invariants_no_greedy() {
+        let config = symbolic_config();
+        let max_turns = config.max_turns;
+        let retry_limit = config.tool_retry_limit;
+
+        let state = any_state();
+        assert_eq!(state.effective_max_tool_calls(&config, &[]), max_turns);
+        let snapshot = state.tool_budget_snapshot(&config, &[]);
+        assert_eq!(snapshot.tool_calls_used, state.tool_calls_executed);
+        assert_eq!(snapshot.tool_calls_limit, max_turns);
+        assert_eq!(
+            snapshot.tool_calls_remaining,
+            max_turns.saturating_sub(state.tool_calls_executed)
+        );
+        assert_eq!(
+            snapshot.allow_tool_call,
+            state.allow_tool_call(&config, &[])
+        );
+        if state.tool_calls_executed >= max_turns {
+            assert!(!state.allow_tool_call(&config, &[]));
+        }
+        if state.consecutive_soft_failure_turns >= retry_limit {
+            assert!(!state.allow_tool_call(&config, &[]));
+        }
+        if state.consecutive_envelope_parse_failures >= retry_limit {
+            assert!(!state.allow_tool_call(&config, &[]));
+        }
+    }
+
+    /// Bounded interleavings: 8 steps of symbolic operations from a fresh
+    /// state, against a symbolic no-greedy config. A harness-side model
+    /// tracks the expected counter values with the documented saturating
+    /// semantics; after every step the real state must equal the model
+    /// exactly (this is what "counters never wrap" means operationally),
+    /// and once the executed count reaches the cap the gate stays closed
+    /// at every point in every interleaving.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    #[kani::stub(std::collections::hash_map::RandomState::new, stub_random_state_new)]
+    fn guardrail_counters_never_wrap_under_interleavings() {
+        let config = symbolic_config();
+        let names: &[ToolName] = &[];
+        let mut state = GuardrailState::default();
+        let mut model = GuardrailState::default();
+
+        for _ in 0..8 {
+            let op: u8 = kani::any();
+            kani::assume(op <= 5);
+            match op {
+                0 => {
+                    let n: u32 = kani::any();
+                    state.count_tool_executed(n);
+                    model.tool_calls_executed = model.tool_calls_executed.saturating_add(n);
+                }
+                1 => {
+                    state.record_envelope_parse_failure();
+                    model.consecutive_envelope_parse_failures =
+                        model.consecutive_envelope_parse_failures.saturating_add(1);
+                }
+                2 => {
+                    state.reset_envelope_parse_failures();
+                    model.consecutive_envelope_parse_failures = 0;
+                }
+                3 => {
+                    state.record_model_api_failure();
+                    model.consecutive_model_api_failures =
+                        model.consecutive_model_api_failures.saturating_add(1);
+                }
+                4 => {
+                    state.reset_model_api_failures();
+                    model.consecutive_model_api_failures = 0;
+                }
+                _ => {
+                    let had_calls: bool = kani::any();
+                    let hard: bool = kani::any();
+                    let non_soft: bool = kani::any();
+                    let parallel: usize = kani::any();
+                    kani::assume(parallel <= 3);
+                    state.on_tool_turn_finished(
+                        &config, parallel, had_calls, hard, non_soft, "kani",
+                    );
+                    if hard || non_soft {
+                        model.consecutive_soft_failure_turns = 0;
+                    } else if had_calls {
+                        model.consecutive_soft_failure_turns =
+                            model.consecutive_soft_failure_turns.saturating_add(1);
+                    }
+                }
+            }
+            assert_eq!(state.tool_calls_executed, model.tool_calls_executed);
+            assert_eq!(
+                state.consecutive_envelope_parse_failures,
+                model.consecutive_envelope_parse_failures
+            );
+            assert_eq!(
+                state.consecutive_model_api_failures,
+                model.consecutive_model_api_failures
+            );
+            assert_eq!(
+                state.consecutive_soft_failure_turns,
+                model.consecutive_soft_failure_turns
+            );
+            // Once the executed count reaches the effective cap, the gate
+            // is closed at every point in every interleaving.
+            if state.tool_calls_executed >= state.effective_max_tool_calls(&config, names) {
+                assert!(!state.allow_tool_call(&config, names));
+            }
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
