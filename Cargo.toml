@@ -157,3 +157,8 @@ required-features = ["lalr-harness"]
 [[example]]
 name = "mock_desktop_loop"
 path = "examples/mock_desktop_loop.rs"
+
+# Kani proof harnesses live behind `#[cfg(kani)]` (ENC-865); register the
+# cfg name so check-cfg does not warn on it in normal builds.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

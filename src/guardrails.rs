@@ -256,7 +256,8 @@ mod proofs {
                     let non_soft: bool = kani::any();
                     let parallel: usize = kani::any();
                     kani::assume(parallel <= 3);
-                    state.on_tool_turn_finished(config, parallel, had_calls, hard, non_soft, "kani");
+                    state
+                        .on_tool_turn_finished(config, parallel, had_calls, hard, non_soft, "kani");
                     if hard || non_soft {
                         model.consecutive_soft_failure_turns = 0;
                     } else if had_calls {
