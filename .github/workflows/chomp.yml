@@ -9,16 +9,27 @@ name: Chomp Review
 # fetches linked Linear tickets with it; absence changes nothing.
 #
 # Supply-chain pinning (Chomp review finding on this PR): the reusable
-# workflow is pinned to the v2.8.0 release tag of chomp-reviewer in
-# the `uses:` ref below, not a mutable branch, and only the secrets
+# workflow is pinned to the commit SHA of the v2.8.1 release of chomp-reviewer in
+# the `uses:` ref below (the trailing comment names the release),
+# not a mutable branch or tag, and only the secrets
 # the reusable workflow declares are passed — never
 # `secrets: inherit`. Since v2.7.6 the scripts checkout resolves to
 # the workflow's own pinned commit (CHOMP-102), so the version lives
 # in exactly one place and there is no chomp_ref input to desync —
-# the duplicated pin this finding flagged. (An interim full-SHA pin
-# was orphaned once by a history rewrite: the object survived but no
-# ref reached it, and reusable-workflow resolution follows refs.)
-# Upgrade = bump the `uses:` ref to the new tag in one commit.
+# the duplicated pin this finding flagged. (The pinned SHA is the release
+# tag's own commit, so it stays reachable through the tag ref; an
+# untagged interim SHA was orphaned once by a history rewrite,
+# which is why the pin always names a tagged release commit.)
+# Upgrade = bump the `uses:` ref to the new release's commit
+# SHA and its trailing release comment in one commit.
+#
+# @chomp fresh reviews (CHOMP-106): an owner, member, or collaborator
+# whose comment on an open PR starts with "@chomp" gets a fresh full
+# review on the current head. The chomp-guard job below holds no
+# secrets and vets the mention first (trusted human sender, anchored
+# command, same-repo PR head - never a fork); the single chomp-review
+# job runs the comment path only when the guard approves, and the
+# reusable workflow re-checks provenance on a forced review.
 #
 # The Chomp engine is enabled via the chomp_agent input below
 # (CHOMP-30, 2026-10-30): the agent's consolidated review replaces the
@@ -35,22 +46,90 @@ permissions:
   pull-requests: read
 
 jobs:
-  chomp-review:
-    if: github.event_name == 'pull_request'
-    uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@v2.8.0
-    with:
-      chomp_agent: "on"
-    secrets:
-      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-      CHOMP_APP_PRIVATE_KEY: ${{ secrets.FORGE_APP_PRIVATE_KEY }}
-      LINEAR_API_KEY: <redacted> secrets.LINEAR_API_KEY }}
+  # The guard job runs only on issue_comment events and holds no
+  # secrets. It decides whether the comment is a fresh-review command
+  # the review job may act on: on an open PR, from a trusted human
+  # (never a bot) whose association is owner, member, or
+  # collaborator, starting with the @chomp command, and with a PR
+  # head that is a branch of this repo, never a fork. Anything else
+  # is a quiet no: the review job simply does not run for it.
+  chomp-guard:
+    if: github.event_name == 'issue_comment'
+    runs-on: ubuntu-latest
+    outputs:
+      fresh: ${{ steps.check.outputs.fresh }}
+    steps:
+      - name: Validate the @chomp mention
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          COMMENTER_TYPE: ${{ github.event.comment.user.type }}
+          AUTHOR_ASSOCIATION: ${{ github.event.comment.author_association }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          IS_PR: ${{ github.event.issue.pull_request != null }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys
 
-  chomp-fresh-review:
-    if: github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.issue.state == 'open' && contains(github.event.comment.body, '@chomp') && contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
-    uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@v2.8.0
+          def deny(reason):
+              print("Not a fresh-review command: %s" % reason)
+              with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+                  fh.write("fresh=false\n")
+              sys.exit(0)
+
+          if os.environ.get("IS_PR") != "true":
+              deny("the comment is not on a pull request")
+          if os.environ.get("COMMENTER_TYPE") == "Bot":
+              deny("bot commenters cannot trigger a review")
+          if os.environ.get("AUTHOR_ASSOCIATION") not in (
+                  "OWNER", "MEMBER", "COLLABORATOR"):
+              deny("author association %s is not trusted"
+                   % os.environ.get("AUTHOR_ASSOCIATION"))
+          body = (os.environ.get("COMMENT_BODY") or "").strip()
+          if not re.match(r"@chomp\b", body):
+              deny("the comment does not start with the @chomp command")
+          repo = os.environ["REPO"]
+          try:
+              out = subprocess.run(
+                  ["gh", "api", "repos/%s/pulls/%s"
+                   % (repo, os.environ["ISSUE_NUMBER"])],
+                  capture_output=True, text=True, check=True).stdout
+              pr = json.loads(out)
+          except Exception as exc:
+              deny("the pull request could not be resolved (%s)" % exc)
+          if pr.get("state") != "open":
+              deny("the pull request is not open")
+          head_repo = ((pr.get("head") or {}).get("repo")
+                       or {}).get("full_name")
+          if head_repo != repo:
+              deny("the PR head lives in %s, not %s; a fresh review "
+                   "never runs on a fork head" % (head_repo, repo))
+          print("Fresh review approved for this @chomp mention")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write("fresh=true\n")
+          PY
+
+  # One caller job for both triggers, so the pin below is the only
+  # one: pull_request events review (and later pushes verify) as
+  # always; issue_comment events run only when the guard approved
+  # the mention, and then as a forced fresh review of that PR. The
+  # reusable workflow serializes runs per PR itself (its concurrency
+  # group keys on pr_number for comment runs), so repeated mentions
+  # queue behind the in-flight review instead of racing it. The
+  # reusable workflow also re-checks the head's provenance on a
+  # forced review, so no caller shape can aim one at a fork.
+  chomp-review:
+    needs: chomp-guard
+    if: >-
+      always() &&
+      (github.event_name == 'pull_request' ||
+      needs.chomp-guard.outputs.fresh == 'true')
+    uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@8198adc137674b6c5dc41ff160a2e171e8ffdfdd # v2.8.1
     with:
       chomp_agent: "on"
-      force_review: "true"
+      force_review: ${{ github.event_name == 'issue_comment' && 'true' || '' }}
       pr_number: ${{ github.event.issue.number }}
     secrets:
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
