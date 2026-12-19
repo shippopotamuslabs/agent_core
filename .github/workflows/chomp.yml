@@ -9,7 +9,7 @@ name: Chomp Review
 # fetches linked Linear tickets with it; absence changes nothing.
 #
 # Supply-chain pinning (Chomp review finding on this PR): the reusable
-# workflow is pinned to the v2.7.9 release tag of chomp-reviewer in
+# workflow is pinned to the v2.8.2 release tag of chomp-reviewer in
 # the `uses:` ref below, not a mutable branch, and only the secrets
 # the reusable workflow declares are passed — never
 # `secrets: inherit`. Since v2.7.6 the scripts checkout resolves to
@@ -34,7 +34,7 @@ permissions:
 
 jobs:
   chomp-review:
-    uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@v2.7.9
+    uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@v2.8.2
     with:
       chomp_agent: "on"
     secrets:
