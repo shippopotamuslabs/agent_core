@@ -100,8 +100,9 @@ before pushing:
 - No code changes ride with docs-only tickets, and no docs-only
   ticket edits `src/`.
 - PR titles follow the org convention — `type(scope): imperative
-  subject (KEY-123)` — and branch names follow Linear's suggested
-  branch for the ticket key.
+  subject (KEY-123)` — and branch names follow the suggested branch
+  name on the Plane ticket (project `CORE`). Tickets live in Plane,
+  not Linear.
 - Any exported-API change (UniFFI surface, `Ffi*` types, event
   schema) carries a bindings check: regenerate the Kotlin bindings
   per the release process in `README.md` before and after the
