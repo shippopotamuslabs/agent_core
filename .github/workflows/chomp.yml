@@ -5,11 +5,11 @@ name: Chomp Review
 # the master job; re-pushes run verification instead of a new review.
 # Requires repo secrets: OPENROUTER_API_KEY, FORGE_APP_PRIVATE_KEY
 # (passed to the workflow under its new CHOMP_APP_PRIVATE_KEY name).
-# Optional: LINEAR_API_KEY (org-level secret) - Chomp's ticket step
-# fetches linked Linear tickets with it; absence changes nothing.
+# Optional: PLANE_API_KEY (org-level secret) - Chomp's ticket step
+# fetches linked Plane tickets with it; absence changes nothing.
 #
 # Supply-chain pinning (Chomp review finding on this PR): the reusable
-# workflow is pinned to the v2.8.3 release tag of chomp-reviewer in
+# workflow is pinned to the v2.8.4 release tag of chomp-reviewer in
 # the `uses:` ref below, not a mutable branch, and only the secrets
 # the reusable workflow declares are passed — never
 # `secrets: inherit`. Since v2.7.6 the scripts checkout resolves to
@@ -34,10 +34,10 @@ permissions:
 
 jobs:
   chomp-review:
-    uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@v2.8.3
+    uses: shippopotamuslabs/chomp-reviewer/.github/workflows/chomp-review.yml@v2.8.4
     with:
       chomp_agent: "on"
     secrets:
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
       CHOMP_APP_PRIVATE_KEY: ${{ secrets.FORGE_APP_PRIVATE_KEY }}
-      LINEAR_API_KEY: <redacted> secrets.LINEAR_API_KEY }}
+      PLANE_API_KEY: ${{ secrets.PLANE_API_KEY }}
